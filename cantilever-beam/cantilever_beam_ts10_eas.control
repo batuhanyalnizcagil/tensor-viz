@@ -1,0 +1,90 @@
+- metadata:
+    created_by: "tuch"
+    host: "poincare.lnm.mw.tum.de"
+    time: "12-05-2026 18-04-42"
+    sha: "6b0bca8c6be53f9db5fcd05612ef4d7248de8d76"
+    version: "2026.3.0-dev"
+
+- general:
+    input_file: "./tests/tutorials/preconditioner/tutorial_prec_solid_cantilever.4C.yaml"
+    problem_type: "Structure"
+    spatial_approximation: "Polynomial"
+    ndim: 3
+
+- field:
+    field: "structure"
+    time: 0
+    step: 0
+    num_nd: 8064
+    max_nodeid: 8063
+    num_ele: 6655
+    num_dof: 24192
+    num_dim: 3
+    mesh_file: "cantilever_beam_ts10_eas.mesh.structure.s0"
+
+- result:
+    field: "structure"
+    time: 0
+    step: 0
+    result_file: "cantilever_beam_ts10_eas.result.structure.s0"
+    Owner:
+      type: "element"
+      columns: 1
+      values: "/step0/Owner.values"
+      ids: "/step0/Owner.ids"
+    Nodeowner:
+      type: "node"
+      columns: 1
+      values: "/step0/Nodeowner.values"
+      ids: "/step0/Nodeowner.ids"
+
+- result:
+    field: "structure"
+    time: 1
+    step: 1
+
+- result:
+    field: "structure"
+    time: 2
+    step: 2
+
+- result:
+    field: "structure"
+    time: 3
+    step: 3
+
+- result:
+    field: "structure"
+    time: 4
+    step: 4
+
+- result:
+    field: "structure"
+    time: 5
+    step: 5
+
+- result:
+    field: "structure"
+    time: 6
+    step: 6
+
+- result:
+    field: "structure"
+    time: 7
+    step: 7
+
+- result:
+    field: "structure"
+    time: 8
+    step: 8
+
+- result:
+    field: "structure"
+    time: 9
+    step: 9
+
+- result:
+    field: "structure"
+    time: 10
+    step: 10
+

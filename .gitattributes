@@ -1,0 +1,5 @@
+# The FE result files under cantilever-beam/ contain base64-encoded binary
+# payloads inline. Force git to treat them as binary everywhere so no
+# line-ending conversion (LF<->CRLF) is ever applied, regardless of a
+# machine's core.autocrlf setting - protects against silent data corruption.
+cantilever-beam/** -text

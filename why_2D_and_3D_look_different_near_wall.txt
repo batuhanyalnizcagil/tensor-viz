@@ -1,0 +1,91 @@
+Why the 2D slice and 3D view show different line density near the wall
+(especially near Y=0, the neutral axis) — and why this is NOT a bug
+=====================================================================
+
+Short answer:
+The 2D and 3D views use different seeding strategies for the streamlines,
+and the physics of the stress field naturally pushes lines away from the
+neutral axis (Y=0) as they travel toward either end of the beam. Both
+effects combine to make the wall region near Y=0 look empty in 3D while
+it looks populated in 2D. The underlying stress data is consistent
+between the two views (verified numerically) — this is a visualization
+difference, not a data error.
+
+1) The two views seed their streamlines completely differently
+----------------------------------------------------------------
+- 3D view (compute_streamline_tubes in stress_utils.py):
+  Seeds streamlines from a SINGLE vertical line placed at the beam's
+  mid-span (Z = 0), with ~40 points spread along the depth (Y).
+  There are NO seed points anywhere near the wall. Any line you see
+  near the wall in the 3D view only got there because it started at
+  mid-span and was traced (integrated) all the way to the wall.
+
+- 2D slice view (compute_2d_slice_trajectories in stress_utils.py):
+  Seeds streamlines from a full GRID of 18 x 9 = 162 points spread
+  across almost the ENTIRE length of the beam, including points placed
+  directly next to the wall.
+
+  => If the 2D plot shows a line right next to the wall, it's because
+     a seed was placed there directly. The 3D view has no such direct
+     seed, so it can only show what happens to reach that area by
+     traveling all the way from mid-span.
+
+2) The stress field itself steers lines away from Y=0
+--------------------------------------------------------
+I traced the actual 3D compression line that starts closest to the
+neutral axis at mid-span (Y ~ 0.01, Z = 0) and followed its path
+toward the wall (which is on the +Z side, at Z ~ 2.34):
+
+    Z position   Y position
+    ----------   ----------
+    0.00 (start)   0.008
+    0.52           0.310
+    0.93           0.356
+    1.43           0.385
+    2.07           0.407
+    2.41 (near wall) 0.421
+
+By the time this line reaches the wall, it has already drifted from
+Y ~ 0 up to Y ~ 0.42 (close to the outer surface, since the beam's
+half-depth is 0.5). This is the normal, expected shape of principal
+stress trajectories: near the neutral axis the tension/compression
+families cross each other at roughly 45 degrees, forming an "hourglass"
+or hyperbola-like pattern. They do NOT run parallel to the neutral axis.
+So a line that starts near Y=0 always curves away from Y=0 as it moves
+toward either end of the beam — it never stays near Y=0 all the way to
+the wall.
+
+This is also why the corner "near the wall AND near Y=0" specifically
+looks empty in the 3D view: every mid-span-seeded line that passes near
+there has already swept away toward the top or bottom surface before it
+gets that far.
+
+3) The stress magnitude near the neutral axis is also much smaller
+-----------------------------------------------------------------
+Near the neutral axis (Y ~ 0), the local principal stress magnitude
+(sigma3_abs) is about 20-30x smaller than near the outer surface
+(roughly 1e-3 vs 3.5e-2 in this dataset). Since line thickness is scaled
+by this magnitude, any line that does exist near Y=0 in the 3D view is
+also rendered thinner and fainter, making it even easier to miss.
+
+4) The underlying data is consistent — this was checked directly
+------------------------------------------------------------------
+Separately, I verified that at the X=0 slice, the 2D calculation (which
+only uses YY, ZZ, YZ) and the full 3D calculation (using all 6 stress
+components) agree almost exactly: the shear terms coupling the X-axis to
+the slice plane (sigma_XY, sigma_XZ) are numerically zero there (~1e-16,
+as expected from beam symmetry), so the 3D principal directions in that
+plane match the 2D ones exactly at 665 of 672 sample points checked. The
+remaining ~1% (all located exactly at the outer surface, Y = 0.5) is a
+separate, minor, physically explainable edge case where the small
+axial/Poisson stress (sigma_XX) locally exceeds the near-zero bending
+stress — not related to the wall/Y=0 density difference discussed above.
+
+Bottom line
+-----------
+No bug, no inconsistency in the physics. The difference in line density
+near the wall comes purely from where each view chooses to place its
+seed points (one line at mid-span vs. a full grid across the whole
+length), combined with the fact that principal stress trajectories
+naturally diverge away from the neutral axis as they travel toward
+either end of the beam.

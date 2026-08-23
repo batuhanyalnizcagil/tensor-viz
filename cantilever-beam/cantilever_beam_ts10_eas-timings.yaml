@@ -1,0 +1,222 @@
+# Teuchos::TimeMonitor report
+---
+Output mode: spacious
+Number of processes: 1
+Time unit: s
+Statistics collected: 
+  - MinOverProcs
+  - MeanOverProcs
+  - MaxOverProcs
+  - MeanOverCallCounts
+Timer names: 
+  - "Adapter::StructureTimIntBaseAlgorithm::SetupStructure"
+  - Calculation
+  - "Core::FE::Discretization::Evaluate"
+  - "Core::FE::Discretization::set_state"
+  - "Core::FE::Evaluate"
+  - "Core::FE::Evaluate LocationVector"
+  - "Core::FE::Evaluate Resize"
+  - "Core::FE::Evaluate assemble"
+  - "Core::FE::Evaluate elements"
+  - "Core::IO::MeshReader::read_external_mesh"
+  - "Core::LinAlg::Solver:  0)   translate_solver_parameters"
+  - "Core::LinAlg::Solver:  1)   Setup"
+  - "Core::LinAlg::Solver:  2)   Solve"
+  - "Core::LinAlg::SparseMatrix::Complete"
+  - "Core::LinAlg::SparseMatrix::Complete(domain,range)"
+  - "Epetra_CrsMatrix::Multiply(TransA,X,Y)"
+  - Input
+  - "Rebalance::rebalance_graph"
+  - "Rebalance::rebalance_node_maps"
+Total times: 
+  "Adapter::StructureTimIntBaseAlgorithm::SetupStructure": 
+    MinOverProcs: 0.332851
+    MeanOverProcs: 0.332851
+    MaxOverProcs: 0.332851
+    MeanOverCallCounts: 0.332851
+  Calculation: 
+    MinOverProcs: 272.532
+    MeanOverProcs: 272.532
+    MaxOverProcs: 272.532
+    MeanOverCallCounts: 272.532
+  "Core::FE::Discretization::Evaluate": 
+    MinOverProcs: 26.4037
+    MeanOverProcs: 26.4037
+    MaxOverProcs: 26.4037
+    MeanOverCallCounts: 0.286997
+  "Core::FE::Discretization::set_state": 
+    MinOverProcs: 0.0121462
+    MeanOverProcs: 0.0121462
+    MaxOverProcs: 0.0121462
+    MeanOverCallCounts: 4.10345e-05
+  "Core::FE::Evaluate": 
+    MinOverProcs: 1.61789
+    MeanOverProcs: 1.61789
+    MaxOverProcs: 1.61789
+    MeanOverCallCounts: 0.147081
+  "Core::FE::Evaluate LocationVector": 
+    MinOverProcs: 0.0727721
+    MeanOverProcs: 0.0727721
+    MaxOverProcs: 0.0727721
+    MeanOverCallCounts: 9.94087e-07
+  "Core::FE::Evaluate Resize": 
+    MinOverProcs: 0.0138213
+    MeanOverProcs: 0.0138213
+    MaxOverProcs: 0.0138213
+    MeanOverCallCounts: 1.88803e-07
+  "Core::FE::Evaluate assemble": 
+    MinOverProcs: 0.0156983
+    MeanOverProcs: 0.0156983
+    MaxOverProcs: 0.0156983
+    MeanOverCallCounts: 2.14443e-07
+  "Core::FE::Evaluate elements": 
+    MinOverProcs: 1.46561
+    MeanOverProcs: 1.46561
+    MaxOverProcs: 1.46561
+    MeanOverCallCounts: 2.00207e-05
+  "Core::IO::MeshReader::read_external_mesh": 
+    MinOverProcs: 0.329941
+    MeanOverProcs: 0.329941
+    MaxOverProcs: 0.329941
+    MeanOverCallCounts: 0.329941
+  "Core::LinAlg::Solver:  0)   translate_solver_parameters": 
+    MinOverProcs: 1.8238e-05
+    MeanOverProcs: 1.8238e-05
+    MaxOverProcs: 1.8238e-05
+    MeanOverCallCounts: 1.8238e-05
+  "Core::LinAlg::Solver:  1)   Setup": 
+    MinOverProcs: 0.335966
+    MeanOverProcs: 0.335966
+    MaxOverProcs: 0.335966
+    MeanOverCallCounts: 0.0139986
+  "Core::LinAlg::Solver:  2)   Solve": 
+    MinOverProcs: 239.526
+    MeanOverProcs: 239.526
+    MaxOverProcs: 239.526
+    MeanOverCallCounts: 9.98024
+  "Core::LinAlg::SparseMatrix::Complete": 
+    MinOverProcs: 0.0474904
+    MeanOverProcs: 0.0474904
+    MaxOverProcs: 0.0474904
+    MeanOverCallCounts: 0.00182656
+  "Core::LinAlg::SparseMatrix::Complete(domain,range)": 
+    MinOverProcs: 0.95045
+    MeanOverProcs: 0.95045
+    MaxOverProcs: 0.95045
+    MeanOverCallCounts: 0.00805467
+  "Epetra_CrsMatrix::Multiply(TransA,X,Y)": 
+    MinOverProcs: 0.00180096
+    MeanOverProcs: 0.00180096
+    MaxOverProcs: 0.00180096
+    MeanOverCallCounts: 3.75199e-05
+  Input: 
+    MinOverProcs: 0.412696
+    MeanOverProcs: 0.412696
+    MaxOverProcs: 0.412696
+    MeanOverCallCounts: 0.412696
+  "Rebalance::rebalance_graph": 
+    MinOverProcs: 0.100825
+    MeanOverProcs: 0.100825
+    MaxOverProcs: 0.100825
+    MeanOverCallCounts: 0.100825
+  "Rebalance::rebalance_node_maps": 
+    MinOverProcs: 0.100918
+    MeanOverProcs: 0.100918
+    MaxOverProcs: 0.100918
+    MeanOverCallCounts: 0.100918
+Call counts:
+  "Adapter::StructureTimIntBaseAlgorithm::SetupStructure": 
+    MinOverProcs: 1
+    MeanOverProcs: 1
+    MaxOverProcs: 1
+    MeanOverCallCounts: 1
+  Calculation: 
+    MinOverProcs: 1
+    MeanOverProcs: 1
+    MaxOverProcs: 1
+    MeanOverCallCounts: 1
+  "Core::FE::Discretization::Evaluate": 
+    MinOverProcs: 92
+    MeanOverProcs: 92
+    MaxOverProcs: 92
+    MeanOverCallCounts: 92
+  "Core::FE::Discretization::set_state": 
+    MinOverProcs: 296
+    MeanOverProcs: 296
+    MaxOverProcs: 296
+    MeanOverCallCounts: 296
+  "Core::FE::Evaluate": 
+    MinOverProcs: 11
+    MeanOverProcs: 11
+    MaxOverProcs: 11
+    MeanOverCallCounts: 11
+  "Core::FE::Evaluate LocationVector": 
+    MinOverProcs: 73205
+    MeanOverProcs: 73205
+    MaxOverProcs: 73205
+    MeanOverCallCounts: 73205
+  "Core::FE::Evaluate Resize": 
+    MinOverProcs: 73205
+    MeanOverProcs: 73205
+    MaxOverProcs: 73205
+    MeanOverCallCounts: 73205
+  "Core::FE::Evaluate assemble": 
+    MinOverProcs: 73205
+    MeanOverProcs: 73205
+    MaxOverProcs: 73205
+    MeanOverCallCounts: 73205
+  "Core::FE::Evaluate elements": 
+    MinOverProcs: 73205
+    MeanOverProcs: 73205
+    MaxOverProcs: 73205
+    MeanOverCallCounts: 73205
+  "Core::IO::MeshReader::read_external_mesh": 
+    MinOverProcs: 1
+    MeanOverProcs: 1
+    MaxOverProcs: 1
+    MeanOverCallCounts: 1
+  "Core::LinAlg::Solver:  0)   translate_solver_parameters": 
+    MinOverProcs: 1
+    MeanOverProcs: 1
+    MaxOverProcs: 1
+    MeanOverCallCounts: 1
+  "Core::LinAlg::Solver:  1)   Setup": 
+    MinOverProcs: 24
+    MeanOverProcs: 24
+    MaxOverProcs: 24
+    MeanOverCallCounts: 24
+  "Core::LinAlg::Solver:  2)   Solve": 
+    MinOverProcs: 24
+    MeanOverProcs: 24
+    MaxOverProcs: 24
+    MeanOverCallCounts: 24
+  "Core::LinAlg::SparseMatrix::Complete": 
+    MinOverProcs: 26
+    MeanOverProcs: 26
+    MaxOverProcs: 26
+    MeanOverCallCounts: 26
+  "Core::LinAlg::SparseMatrix::Complete(domain,range)": 
+    MinOverProcs: 118
+    MeanOverProcs: 118
+    MaxOverProcs: 118
+    MeanOverCallCounts: 118
+  "Epetra_CrsMatrix::Multiply(TransA,X,Y)": 
+    MinOverProcs: 48
+    MeanOverProcs: 48
+    MaxOverProcs: 48
+    MeanOverCallCounts: 48
+  Input: 
+    MinOverProcs: 1
+    MeanOverProcs: 1
+    MaxOverProcs: 1
+    MeanOverCallCounts: 1
+  "Rebalance::rebalance_graph": 
+    MinOverProcs: 1
+    MeanOverProcs: 1
+    MaxOverProcs: 1
+    MeanOverCallCounts: 1
+  "Rebalance::rebalance_node_maps": 
+    MinOverProcs: 1
+    MeanOverProcs: 1
+    MaxOverProcs: 1
+    MeanOverCallCounts: 1
