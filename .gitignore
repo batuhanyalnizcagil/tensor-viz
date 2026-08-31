@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+*.log
 
 # Large additional datasets (multiple GB) - kept locally / in the user's own
 # zip backup, not committed to keep the repo a reasonable size.

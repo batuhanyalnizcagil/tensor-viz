@@ -22,10 +22,15 @@ def compute_streamline_tubes(mesh, density=40, max_length=None, base_radius=None
     bounds = mesh.bounds
     y_min, y_max = bounds[2], bounds[3]
     inset = 0.02 * (y_max - y_min)
+    # Seed through the mesh's own center in X/Z, not the global origin - a
+    # mesh that isn't centered on (0, *, 0) (e.g. an anatomical geometry like
+    # a heart) would otherwise have its seed line miss the solid geometry
+    # entirely and produce zero streamlines.
+    cx, cz = mesh.center[0], mesh.center[2]
 
     seed_line = pv.Line(
-        pointa=(0.0, y_min + inset, 0.0),
-        pointb=(0.0, y_max - inset, 0.0),
+        pointa=(cx, y_min + inset, cz),
+        pointb=(cx, y_max - inset, cz),
         resolution=max(int(density), 2),
     )
 

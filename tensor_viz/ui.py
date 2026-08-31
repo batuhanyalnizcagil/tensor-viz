@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import os
@@ -76,6 +77,7 @@ class TensorViewerApp(TrameApp):
         self.state.slice_normal_x = 1.0
         self.state.slice_normal_y = 0.0
         self.state.slice_normal_z = 0.0
+        self.state.scene_loading = False
 
         self._refresh_dataset_metadata()
         self._build_ui()
@@ -119,10 +121,28 @@ class TensorViewerApp(TrameApp):
             self.state.slice_origin_y = round(float(center[1]), 6)
             self.state.slice_origin_z = round(float(center[2]), 6)
 
-    def _on_dataset_change(self, **kwargs):
-        self._refresh_dataset_metadata()
+    async def _on_dataset_change(self, **kwargs):
+        # Heavy meshes (e.g. the heart, ~674k points) take a long time to
+        # load/process. That work is synchronous CPU-bound code, which would
+        # otherwise block the whole asyncio event loop - including the
+        # network write needed to show the "loading" overlay - so the data
+        # computation runs in a background thread here. Only the final
+        # plotter/render step runs back on the main thread: PyVista's
+        # trame view push relies on the main thread's asyncio event loop and
+        # crashes if touched from a worker thread.
+        self.state.scene_loading = True
+        self.state.flush()
+        loop = asyncio.get_event_loop()
+
+        def _work():
+            self._refresh_dataset_metadata()
+            return self._compute_scene_data()
+
+        data = await loop.run_in_executor(None, _work)
         self._camera_initialized = False
-        self._update_scene()
+        self._apply_scene_data(data)
+        self.state.scene_loading = False
+        self.state.flush()
 
     def _clear_actors(self):
         for actor in self._actors.values():
@@ -133,24 +153,46 @@ class TensorViewerApp(TrameApp):
         assoc, _, name = self.state.field_value.partition(":")
         return name, assoc
 
-    def _update_scene(self):
+    def _compute_scene_data(self):
+        """Pure data computation for the current state (mesh load, tensor
+        math, streamline/glyph geometry) - safe to run in a background
+        thread, since none of it touches self.plotter. PyVista/VTK's
+        rendering path (anything that calls self.plotter.render(), directly
+        or via add_mesh/remove_actor) needs the asyncio event loop of the
+        main thread to push updates to the browser, so it must never run
+        off-thread - only _apply_scene_data below may touch self.plotter."""
         field_name, association = self._current_field()
-        self.state.field_display_name = field_name
-
         mesh = load_mesh(self.state.dataset_key, int(self.state.timestep))
         mesh = compute_principal_directions(mesh, field_name, association=association)
         mesh = warp_mesh(mesh, factor=float(self.state.warp_factor))
 
         stats = get_field_stats(mesh)
+
+        mode = self.state.display_mode
+        tube_max = tube_min = glyph_max = glyph_min = None
+        if mode in ("Streamlines", "Both"):
+            tube_max, tube_min = compute_streamline_tubes(mesh, density=int(self.state.density))
+        if mode in ("Glyphs", "Both"):
+            tolerance = max(0.15 - int(self.state.glyph_density) * 0.013, 0.005)
+            glyph_max, glyph_min = compute_tensor_glyphs(mesh, tolerance=tolerance)
+
+        return {
+            "field_name": field_name, "mesh": mesh, "stats": stats,
+            "tube_max": tube_max, "tube_min": tube_min,
+            "glyph_max": glyph_max, "glyph_min": glyph_min,
+        }
+
+    def _apply_scene_data(self, data):
+        """Push precomputed data into the plotter and render. Must run on
+        the main thread (see _compute_scene_data)."""
+        self.state.field_display_name = data["field_name"]
+        stats = data["stats"]
         self.state.eig_max_min = f"{stats['eig_max_min']:.3e}"
         self.state.eig_max_max = f"{stats['eig_max_max']:.3e}"
         self.state.eig_min_min = f"{stats['eig_min_min']:.3e}"
         self.state.eig_min_max = f"{stats['eig_min_max']:.3e}"
 
-        mode = self.state.display_mode
-        show_streamlines = mode in ("Streamlines", "Both")
-        show_glyphs = mode in ("Glyphs", "Both")
-
+        mesh = data["mesh"]
         self._clear_actors()
         try:
             opacity = max(0.0, min(1.0, float(self.state.geometry_opacity)))
@@ -160,20 +202,17 @@ class TensorViewerApp(TrameApp):
         self._actors["geometry"].visibility = bool(self.state.show_geometry)
         self._actors["bbox"] = self.plotter.add_bounding_box(color="black", line_width=1)
 
-        if show_streamlines:
-            tube_max, tube_min = compute_streamline_tubes(mesh, density=int(self.state.density))
-            if tube_max.n_points > 0:
-                self._actors["max_streamlines"] = self.plotter.add_mesh(tube_max, color="#cc1515", smooth_shading=True)
-            if tube_min.n_points > 0:
-                self._actors["min_streamlines"] = self.plotter.add_mesh(tube_min, color="#1530cc", smooth_shading=True)
+        tube_max, tube_min = data["tube_max"], data["tube_min"]
+        if tube_max is not None and tube_max.n_points > 0:
+            self._actors["max_streamlines"] = self.plotter.add_mesh(tube_max, color="#cc1515", smooth_shading=True)
+        if tube_min is not None and tube_min.n_points > 0:
+            self._actors["min_streamlines"] = self.plotter.add_mesh(tube_min, color="#1530cc", smooth_shading=True)
 
-        if show_glyphs:
-            tolerance = 0.15 - int(self.state.glyph_density) * 0.013
-            glyph_max, glyph_min = compute_tensor_glyphs(mesh, tolerance=max(tolerance, 0.005))
-            if glyph_max.n_points > 0:
-                self._actors["max_glyphs"] = self.plotter.add_mesh(glyph_max, color="#cc1515", line_width=3)
-            if glyph_min.n_points > 0:
-                self._actors["min_glyphs"] = self.plotter.add_mesh(glyph_min, color="#1530cc", line_width=3)
+        glyph_max, glyph_min = data["glyph_max"], data["glyph_min"]
+        if glyph_max is not None and glyph_max.n_points > 0:
+            self._actors["max_glyphs"] = self.plotter.add_mesh(glyph_max, color="#cc1515", line_width=3)
+        if glyph_min is not None and glyph_min.n_points > 0:
+            self._actors["min_glyphs"] = self.plotter.add_mesh(glyph_min, color="#1530cc", line_width=3)
 
         if not self._camera_initialized:
             self.plotter.camera_position = "iso"
@@ -184,90 +223,117 @@ class TensorViewerApp(TrameApp):
         if self.ctrl.view_update:
             self.ctrl.view_update()
 
-    def _on_scene_input_change(self, **kwargs):
-        self._update_scene()
+    def _update_scene(self):
+        """Synchronous convenience wrapper (compute + apply on the same
+        thread) - used at startup and from other synchronous contexts."""
+        self._apply_scene_data(self._compute_scene_data())
 
-    def _export_animation(self, **kwargs):
-        saved_timestep = int(self.state.timestep)
-        n_timesteps = len(list_timesteps(self.state.dataset_key))
+    async def _on_scene_input_change(self, **kwargs):
+        self.state.scene_loading = True
+        self.state.flush()
+        loop = asyncio.get_event_loop()
+        data = await loop.run_in_executor(None, self._compute_scene_data)
+        self._apply_scene_data(data)
+        self.state.scene_loading = False
+        self.state.flush()
 
+    async def _export_animation(self, **kwargs):
         self.state.exporting = True
         self.state.export_status = ""
         self.state.flush()
+        loop = asyncio.get_event_loop()
+
+        saved_timestep = int(self.state.timestep)
+        n_timesteps = len(list_timesteps(self.state.dataset_key))
 
         frames = []
         for i in range(n_timesteps):
             self.state.timestep = i
-            self._update_scene()
+            # Compute (safe off-thread) and apply/screenshot (main thread
+            # only - see _compute_scene_data) for each frame in turn; the
+            # await between frames also gives the "Rendering frame i/N"
+            # status a chance to actually reach the browser.
+            data = await loop.run_in_executor(None, self._compute_scene_data)
+            self._apply_scene_data(data)
             frames.append(self.plotter.screenshot(return_img=True))
-
-        out_path = os.path.join(OUTPUT_DIR, "principal_stress_animation.mp4")
-        imageio.mimsave(out_path, frames, fps=4)
+            self.state.export_status = f"Rendering frame {i + 1}/{n_timesteps}..."
+            self.state.flush()
 
         self.state.timestep = saved_timestep
-        self._update_scene()
+        data = await loop.run_in_executor(None, self._compute_scene_data)
+        self._apply_scene_data(data)
+
+        out_path = os.path.join(OUTPUT_DIR, "principal_stress_animation.mp4")
+        await loop.run_in_executor(None, lambda: imageio.mimsave(out_path, frames, fps=4))
+
         self.state.export_status = f"Animation saved to: {out_path}"
         self.state.exporting = False
+        self.state.flush()
 
-    def _generate_2d_slice(self, **kwargs):
+    async def _generate_2d_slice(self, **kwargs):
         self.state.slice_generating = True
         self.state.slice_status = ""
         self.state.flush()
+        loop = asyncio.get_event_loop()
 
-        field_name, association = self._current_field()
-        timestep = int(self.state.timestep)
-        mesh = load_mesh(self.state.dataset_key, timestep)
-        mesh = warp_mesh(mesh, factor=float(self.state.warp_factor))
+        def _work():
+            field_name, association = self._current_field()
+            timestep = int(self.state.timestep)
+            mesh = load_mesh(self.state.dataset_key, timestep)
+            mesh = warp_mesh(mesh, factor=float(self.state.warp_factor))
 
-        try:
-            origin = (float(self.state.slice_origin_x), float(self.state.slice_origin_y), float(self.state.slice_origin_z))
-            normal = (float(self.state.slice_normal_x), float(self.state.slice_normal_y), float(self.state.slice_normal_z))
-        except (TypeError, ValueError):
-            origin, normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
+            try:
+                origin = (float(self.state.slice_origin_x), float(self.state.slice_origin_y), float(self.state.slice_origin_z))
+                normal = (float(self.state.slice_normal_x), float(self.state.slice_normal_y), float(self.state.slice_normal_z))
+            except (TypeError, ValueError):
+                origin, normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
 
-        data = compute_slice_trajectories(mesh, field_name, association=association, origin=origin, normal=normal)
+            data = compute_slice_trajectories(mesh, field_name, association=association, origin=origin, normal=normal)
 
-        u_min, u_max = data["u_min"], data["u_max"]
-        v_min, v_max = data["v_min"], data["v_max"]
+            u_min, u_max = data["u_min"], data["u_max"]
+            v_min, v_max = data["v_min"], data["v_max"]
 
-        fig, ax = plt.subplots(figsize=(10, 3.2))
-        ax.set_facecolor("#f5f5f5")
-        for lu, lv in data["max_lines"]:
-            ax.plot(lu, lv, color="#cc1515", lw=0.9, alpha=0.85)
-        for lu, lv in data["min_lines"]:
-            ax.plot(lu, lv, color="#1530cc", lw=0.9, alpha=0.85)
+            fig, ax = plt.subplots(figsize=(10, 3.2))
+            ax.set_facecolor("#f5f5f5")
+            for lu, lv in data["max_lines"]:
+                ax.plot(lu, lv, color="#cc1515", lw=0.9, alpha=0.85)
+            for lu, lv in data["min_lines"]:
+                ax.plot(lu, lv, color="#1530cc", lw=0.9, alpha=0.85)
 
-        ax.plot([u_min, u_max], [v_max, v_max], "k-", lw=1.5)
-        ax.plot([u_min, u_max], [v_min, v_min], "k-", lw=1.5)
-        ax.plot([u_min, u_min], [v_min, v_max], "k-", lw=1.0)
-        ax.plot([u_max, u_max], [v_min, v_max], "k-", lw=1.0)
+            ax.plot([u_min, u_max], [v_max, v_max], "k-", lw=1.5)
+            ax.plot([u_min, u_max], [v_min, v_min], "k-", lw=1.5)
+            ax.plot([u_min, u_min], [v_min, v_max], "k-", lw=1.0)
+            ax.plot([u_max, u_max], [v_min, v_max], "k-", lw=1.0)
 
-        pad = 0.1 * max(u_max - u_min, v_max - v_min, 1e-12)
-        ax.set_xlim(u_min - pad, u_max + pad)
-        ax.set_ylim(v_min - pad, v_max + pad)
-        ax.set_xlabel("u (in-plane axis 1)", fontsize=10)
-        ax.set_ylabel("v (in-plane axis 2)", fontsize=10)
-        ax.set_title(
-            f"Principal trajectories — {field_name} — timestep {timestep}\n"
-            f"origin={origin}, normal={normal}",
-            fontsize=10, fontweight="bold",
-        )
-        ax.set_aspect("equal")
-        ax.legend(handles=[
-            mpatches.Patch(color="#cc1515", label="Max principal"),
-            mpatches.Patch(color="#1530cc", label="Min principal"),
-        ], loc="upper right", fontsize=8, framealpha=0.95)
-        fig.tight_layout()
+            pad = 0.1 * max(u_max - u_min, v_max - v_min, 1e-12)
+            ax.set_xlim(u_min - pad, u_max + pad)
+            ax.set_ylim(v_min - pad, v_max + pad)
+            ax.set_xlabel("u (in-plane axis 1)", fontsize=10)
+            ax.set_ylabel("v (in-plane axis 2)", fontsize=10)
+            ax.set_title(
+                f"Principal trajectories — {field_name} — timestep {timestep}\n"
+                f"origin={origin}, normal={normal}",
+                fontsize=10, fontweight="bold",
+            )
+            ax.set_aspect("equal")
+            ax.legend(handles=[
+                mpatches.Patch(color="#cc1515", label="Max principal"),
+                mpatches.Patch(color="#1530cc", label="Min principal"),
+            ], loc="upper right", fontsize=8, framealpha=0.95)
+            fig.tight_layout()
 
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=150)
-        plt.close(fig)
-        buf.seek(0)
-        encoded = base64.b64encode(buf.read()).decode("ascii")
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=150)
+            plt.close(fig)
+            buf.seek(0)
+            encoded = base64.b64encode(buf.read()).decode("ascii")
+            return encoded, timestep, field_name
 
+        encoded, timestep, field_name = await loop.run_in_executor(None, _work)
         self.state.slice_image_src = f"data:image/png;base64,{encoded}"
         self.state.slice_status = f"Generated for timestep {timestep}, field '{field_name}'."
         self.state.slice_generating = False
+        self.state.flush()
 
     def _on_geometry_visibility_change(self, **kwargs):
         geometry = self._actors.get("geometry")
@@ -294,6 +360,7 @@ class TensorViewerApp(TrameApp):
                     item_value="value",
                     density="compact",
                     hide_details=True,
+                    disabled=("scene_loading", False),
                     classes="mb-3",
                 )
 
@@ -305,6 +372,7 @@ class TensorViewerApp(TrameApp):
                     item_value="value",
                     density="compact",
                     hide_details=True,
+                    disabled=("scene_loading", False),
                     classes="mb-3",
                 )
 
@@ -313,6 +381,7 @@ class TensorViewerApp(TrameApp):
                     v_model=("display_mode", "Streamlines"),
                     mandatory=True,
                     dense=True,
+                    disabled=("scene_loading", False),
                     classes="mb-4",
                     style="width: 100%;",
                 ):
@@ -330,6 +399,7 @@ class TensorViewerApp(TrameApp):
                     v_model=("timestep", 0),
                     min=0, max=("max_timestep", self.state.max_timestep), step=1,
                     label="Timestep", thumb_label=True, dense=True, hide_details=True,
+                    disabled=("scene_loading", False),
                     classes="mb-3",
                 )
                 v3.VSlider(
@@ -467,6 +537,21 @@ class TensorViewerApp(TrameApp):
                                         classes="mt-1",
                                         style="font-style: italic; opacity: 0.7; font-size: 12px;",
                                     )
+
+                            with html.Div(
+                                style=(
+                                    "scene_loading ? "
+                                    "'position:absolute; inset:0; z-index:10; display:flex; "
+                                    "flex-direction:column; align-items:center; justify-content:center; "
+                                    "background:rgba(245,245,245,0.85);' : 'display:none;'",
+                                ),
+                            ):
+                                v3.VProgressCircular(indeterminate=True, size=64, width=6, color="primary")
+                                html.Div(
+                                    "Computing... (large meshes can take a while)",
+                                    classes="mt-3",
+                                    style="font-size: 14px; font-weight: 500; color: #333;",
+                                )
 
                     with html.Div(
                         style=("active_tab === '2d' ? 'flex:1 1 auto; min-height:0; overflow:auto;' : 'display:none;'",),

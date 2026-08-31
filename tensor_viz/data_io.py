@@ -28,6 +28,10 @@ DATASETS = {
         "vtk_dir": os.path.join(_VIP, "artery", "artery-vtk-files"),
         "prefix": "structure",
     },
+    "Heart": {
+        "vtk_dir": os.path.join(_VIP, "heart", "heart-vtk-files"),
+        "prefix": "structure",
+    },
 }
 
 
