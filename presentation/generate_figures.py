@@ -1,8 +1,12 @@
 """Regenerates the static PNG figures used by build_pdf.py, using the actual
 tensor_viz pipeline (data_io / tensor_analysis / visualization) rather than
-ad-hoc plotting, so the reproduction guide stays in sync with the app. Uses
-the cantilever beam dataset (nodal_cauchy_stresses_xyz), timestep 10, as the
-illustrative example referenced in the guide text.
+ad-hoc plotting, so the reproduction guide stays in sync with the app.
+
+The cantilever beam (nodal_cauchy_stresses_xyz, timestep 10) is the running
+example for most figures. The artery dataset is rendered separately, with a
+slice plane that is deliberately not X=0, to show the generalized pipeline
+actually working on a different geometry and a different tensor field rather
+than just being described in prose.
 
 Run manually when the pipeline or app styling changes:
     python presentation/generate_figures.py
@@ -24,9 +28,8 @@ from tensor_viz.visualization import compute_streamline_tubes, compute_tensor_gl
 pv.OFF_SCREEN = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATASET = "Cantilever beam"
-FIELD_NAME, ASSOCIATION = "nodal_cauchy_stresses_xyz", "point"
-TIMESTEP = 10
+BEAM = dict(dataset="Cantilever beam", field_name="nodal_cauchy_stresses_xyz", association="point", timestep=10)
+ARTERY = dict(dataset="Artery", field_name="nodal_GL_strains_xyz", association="point", timestep=0)
 WINDOW_SIZE = (900, 700)
 
 _FONT_PATH = os.path.join(matplotlib.get_data_path(), "fonts", "ttf", "DejaVuSans.ttf")
@@ -36,9 +39,9 @@ _FONT_BOLD = ImageFont.truetype(_FONT_BOLD_PATH, 16)
 _FONT_SMALL = ImageFont.truetype(_FONT_PATH, 12)
 
 
-def _base_scene(warp_factor):
-    mesh = load_mesh(DATASET, TIMESTEP)
-    mesh = compute_principal_directions(mesh, FIELD_NAME, association=ASSOCIATION)
+def _base_scene(spec, warp_factor):
+    mesh = load_mesh(spec["dataset"], spec["timestep"])
+    mesh = compute_principal_directions(mesh, spec["field_name"], association=spec["association"])
     mesh = warp_mesh(mesh, factor=warp_factor)
     return mesh
 
@@ -49,7 +52,7 @@ def _new_plotter():
     return p
 
 
-def _draw_legend(img, field_name, stats, note="Tube/glyph thickness ∝ |eigenvalue|"):
+def _draw_legend(img, field_name, stats, note="Tube/glyph thickness proportional to |eigenvalue|"):
     """Mirror the app's own bottom-left HTML legend (field name, max/min
     principal ranges, thickness note) directly onto the screenshot, matching
     the custom PIL-based legend used in place of PyVista's clipped built-in
@@ -80,7 +83,7 @@ def _draw_legend(img, field_name, stats, note="Tube/glyph thickness ∝ |eigenva
 def render_warp_comparison():
     imgs = []
     for warp_factor, label in ((0.0, "Warp scale = 0 (reference)"), (1.0, "Warp scale = 1 (true deflection)")):
-        mesh = _base_scene(warp_factor)
+        mesh = _base_scene(BEAM, warp_factor)
         p = _new_plotter()
         p.add_mesh(mesh, color="lightgray", opacity=1.0)
         p.add_bounding_box(color="black", line_width=1)
@@ -99,21 +102,21 @@ def render_warp_comparison():
     print("Saved warp_comparison.png")
 
 
-def _render_mode(display_mode, out_name):
-    mesh = _base_scene(warp_factor=1.0)
+def render_3d(spec, display_mode, out_name, opacity=0.15, density=40, glyph_tolerance=0.05, warp_factor=1.0):
+    mesh = _base_scene(spec, warp_factor)
     stats = get_field_stats(mesh)
     p = _new_plotter()
-    p.add_mesh(mesh, color="lightgray", opacity=0.15)
+    p.add_mesh(mesh, color="lightgray", opacity=opacity)
     p.add_bounding_box(color="black", line_width=1)
 
     if display_mode in ("Streamlines", "Both"):
-        tube_max, tube_min = compute_streamline_tubes(mesh, density=40)
+        tube_max, tube_min = compute_streamline_tubes(mesh, density=density)
         if tube_max.n_points > 0:
             p.add_mesh(tube_max, color="#cc1515", smooth_shading=True)
         if tube_min.n_points > 0:
             p.add_mesh(tube_min, color="#1530cc", smooth_shading=True)
     if display_mode in ("Glyphs", "Both"):
-        glyph_max, glyph_min = compute_tensor_glyphs(mesh, tolerance=0.05)
+        glyph_max, glyph_min = compute_tensor_glyphs(mesh, tolerance=glyph_tolerance)
         if glyph_max.n_points > 0:
             p.add_mesh(glyph_max, color="#cc1515", line_width=3)
         if glyph_min.n_points > 0:
@@ -125,21 +128,20 @@ def _render_mode(display_mode, out_name):
     p.close()
 
     img = Image.fromarray(arr)
-    img = _draw_legend(img, FIELD_NAME, stats)
+    img = _draw_legend(img, spec["field_name"], stats)
     img.save(os.path.join(HERE, out_name))
     print(f"Saved {out_name}")
 
 
-def render_2d_slice():
-    mesh = load_mesh(DATASET, TIMESTEP)
+def render_2d_slice(spec, origin, normal, out_name, figsize=(10, 3.2)):
+    mesh = load_mesh(spec["dataset"], spec["timestep"])
     mesh = warp_mesh(mesh, factor=1.0)
-    origin, normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
-    data = compute_slice_trajectories(mesh, FIELD_NAME, association=ASSOCIATION, origin=origin, normal=normal)
+    data = compute_slice_trajectories(mesh, spec["field_name"], association=spec["association"], origin=origin, normal=normal)
 
     u_min, u_max = data["u_min"], data["u_max"]
     v_min, v_max = data["v_min"], data["v_max"]
 
-    fig, ax = plt.subplots(figsize=(10, 3.2))
+    fig, ax = plt.subplots(figsize=figsize)
     ax.set_facecolor("#f5f5f5")
     for lu, lv in data["max_lines"]:
         ax.plot(lu, lv, color="#cc1515", lw=0.9, alpha=0.85)
@@ -157,7 +159,7 @@ def render_2d_slice():
     ax.set_xlabel("u (in-plane axis 1)", fontsize=10)
     ax.set_ylabel("v (in-plane axis 2)", fontsize=10)
     ax.set_title(
-        f"Principal trajectories — {FIELD_NAME} — timestep {TIMESTEP}\n"
+        f"Principal trajectories: {spec['field_name']}, timestep {spec['timestep']}\n"
         f"origin={origin}, normal={normal}",
         fontsize=10, fontweight="bold",
     )
@@ -167,14 +169,23 @@ def render_2d_slice():
         mpatches.Patch(color="#1530cc", label="Min principal"),
     ], loc="upper right", fontsize=8, framealpha=0.95)
     fig.tight_layout()
-    fig.savefig(os.path.join(HERE, "2d_slice.png"), dpi=150)
+    fig.savefig(os.path.join(HERE, out_name), dpi=150)
     plt.close(fig)
-    print("Saved 2d_slice.png")
+    print(f"Saved {out_name}")
 
 
 if __name__ == "__main__":
     render_warp_comparison()
-    _render_mode("Streamlines", "3d_streamlines.png")
-    _render_mode("Glyphs", "3d_glyphs.png")
-    _render_mode("Both", "3d_both.png")
-    render_2d_slice()
+    render_3d(BEAM, "Streamlines", "3d_streamlines.png")
+    render_3d(BEAM, "Glyphs", "3d_glyphs.png")
+    render_3d(BEAM, "Both", "3d_both.png")
+    render_2d_slice(BEAM, origin=(0.0, 0.0, 0.0), normal=(1.0, 0.0, 0.0), out_name="2d_slice.png")
+
+    # A second dataset with a non-axis-aligned slice plane, to actually
+    # demonstrate the generalized pipeline on different geometry and a
+    # different field rather than only describing it.
+    render_3d(ARTERY, "Streamlines", "artery_streamlines.png", opacity=0.2, density=30)
+    render_2d_slice(
+        ARTERY, origin=(0.05705, 0.05705, 0.0), normal=(0.3, 0.3, 1.0),
+        out_name="artery_slice.png", figsize=(6, 5),
+    )

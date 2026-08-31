@@ -311,7 +311,7 @@ class TensorViewerApp(TrameApp):
             ax.set_xlabel("u (in-plane axis 1)", fontsize=10)
             ax.set_ylabel("v (in-plane axis 2)", fontsize=10)
             ax.set_title(
-                f"Principal trajectories — {field_name} — timestep {timestep}\n"
+                f"Principal trajectories: {field_name}, timestep {timestep}\n"
                 f"origin={origin}, normal={normal}",
                 fontsize=10, fontweight="bold",
             )
