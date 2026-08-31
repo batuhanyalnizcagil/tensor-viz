@@ -16,18 +16,24 @@ from trame.ui.vuetify3 import SinglePageWithDrawerLayout
 from trame.widgets import html
 from trame.widgets import vuetify3 as v3
 
-from tensor_viz.data_io import PROJECT_ROOT, list_timesteps, load_mesh, warp_mesh
-from tensor_viz.stress_analysis import (
-    compute_2d_slice_trajectories,
-    compute_principal_vectors,
-    get_stress_stats,
+from tensor_viz.data_io import PROJECT_ROOT, discover_tensor_fields, list_datasets, list_timesteps, load_mesh, warp_mesh
+from tensor_viz.tensor_analysis import (
+    compute_principal_directions,
+    compute_slice_trajectories,
+    get_field_stats,
 )
 from tensor_viz.visualization import compute_streamline_tubes, compute_tensor_glyphs
 
 pv.OFF_SCREEN = True
 
-N_TIMESTEPS = len(list_timesteps())
 OUTPUT_DIR = os.path.join(PROJECT_ROOT, "outputs")
+
+SECTION_TITLE_STYLE = "font-size: 14px; font-weight: 600; margin-top: 10px; margin-bottom: 4px;"
+
+
+def section_title(text, first=False):
+    style = SECTION_TITLE_STYLE if not first else SECTION_TITLE_STYLE.replace("margin-top: 10px", "margin-top: 4px")
+    return html.Div(text, style=style)
 
 
 class TensorViewerApp(TrameApp):
@@ -38,16 +44,23 @@ class TensorViewerApp(TrameApp):
 
         self.plotter = pv.Plotter(off_screen=True)
         self.plotter.set_background("#f5f5f5")
+        self.plotter.add_axes()
         self._actors = {}
-        self._legend_added = False
+        self._camera_initialized = False
+
+        self._dataset_options = [{"title": k, "value": k} for k in list_datasets()]
+        default_dataset = list_datasets()[0]
+
+        self.state.dataset_key = default_dataset
+        self.state.dataset_options = self._dataset_options
 
         self.state.timestep = 0
         self.state.density = 40
-        self.state.max_timestep = N_TIMESTEPS - 1
-        self.state.sigma1_min = self.state.sigma1_max = "-"
-        self.state.sigma3_min = self.state.sigma3_max = "-"
-        self.state.show_beam = True
-        self.state.beam_opacity = 15
+        self.state.field_display_name = "-"
+        self.state.eig_max_min = self.state.eig_max_max = "-"
+        self.state.eig_min_min = self.state.eig_min_max = "-"
+        self.state.show_geometry = True
+        self.state.geometry_opacity = 0.15
         self.state.warp_factor = 1.0
         self.state.display_mode = "Streamlines"
         self.state.glyph_density = 5
@@ -57,70 +70,115 @@ class TensorViewerApp(TrameApp):
         self.state.slice_image_src = ""
         self.state.slice_status = ""
         self.state.slice_generating = False
+        self.state.slice_origin_x = 0.0
+        self.state.slice_origin_y = 0.0
+        self.state.slice_origin_z = 0.0
+        self.state.slice_normal_x = 1.0
+        self.state.slice_normal_y = 0.0
+        self.state.slice_normal_z = 0.0
 
+        self._refresh_dataset_metadata()
         self._build_ui()
         self._update_scene()
 
-        for var in ("timestep", "density", "warp_factor", "display_mode", "glyph_density"):
+        for var in ("timestep", "density", "warp_factor", "display_mode", "glyph_density", "field_value"):
             self.state.change(var)(self._on_scene_input_change)
-        self.state.change("show_beam")(self._on_beam_visibility_change)
-        self.state.change("beam_opacity")(self._on_beam_visibility_change)
+        self.state.change("show_geometry")(self._on_geometry_visibility_change)
+        self.state.change("geometry_opacity")(self._on_geometry_visibility_change)
+        self.state.change("dataset_key")(self._on_dataset_change)
+
+    def _refresh_dataset_metadata(self):
+        """(Re)discover timesteps and tensor fields for the currently
+        selected dataset. Called on startup and whenever the dataset changes,
+        since each dataset has its own timestep count and its own set of
+        available point/cell tensor fields."""
+        dataset_key = self.state.dataset_key
+        n_timesteps = len(list_timesteps(dataset_key))
+
+        probe_mesh = load_mesh(dataset_key, 0)
+        fields = discover_tensor_fields(probe_mesh)
+        self._field_options = [
+            {"title": f"{f['name']}  ({f['association']}, {f['n_components']}-comp)", "value": f"{f['association']}:{f['name']}"}
+            for f in fields
+        ]
+
+        # Default the slice plane to pass through the mesh's own center -
+        # (0,0,0) only makes sense for geometry centered on the origin (like
+        # the cantilever beam); other meshes (e.g. the artery) may not even
+        # touch X=0, which would silently produce an empty 2D slice.
+        center = probe_mesh.center
+
+        with self.state.suppress_change_listeners(
+            "timestep", "field_value", "slice_origin_x", "slice_origin_y", "slice_origin_z",
+        ):
+            self.state.max_timestep = n_timesteps - 1
+            self.state.timestep = 0
+            self.state.field_options = self._field_options
+            self.state.field_value = self._field_options[0]["value"] if self._field_options else ""
+            self.state.slice_origin_x = round(float(center[0]), 6)
+            self.state.slice_origin_y = round(float(center[1]), 6)
+            self.state.slice_origin_z = round(float(center[2]), 6)
+
+    def _on_dataset_change(self, **kwargs):
+        self._refresh_dataset_metadata()
+        self._camera_initialized = False
+        self._update_scene()
 
     def _clear_actors(self):
         for actor in self._actors.values():
             self.plotter.remove_actor(actor)
         self._actors = {}
 
+    def _current_field(self):
+        assoc, _, name = self.state.field_value.partition(":")
+        return name, assoc
+
     def _update_scene(self):
-        mesh = load_mesh(int(self.state.timestep))
-        compute_principal_vectors(mesh)
+        field_name, association = self._current_field()
+        self.state.field_display_name = field_name
+
+        mesh = load_mesh(self.state.dataset_key, int(self.state.timestep))
+        mesh = compute_principal_directions(mesh, field_name, association=association)
         mesh = warp_mesh(mesh, factor=float(self.state.warp_factor))
 
-        stats = get_stress_stats(mesh)
-        self.state.sigma1_min = f"{stats['sigma1_min']:.3e}"
-        self.state.sigma1_max = f"{stats['sigma1_max']:.3e}"
-        self.state.sigma3_min = f"{stats['sigma3_min']:.3e}"
-        self.state.sigma3_max = f"{stats['sigma3_max']:.3e}"
+        stats = get_field_stats(mesh)
+        self.state.eig_max_min = f"{stats['eig_max_min']:.3e}"
+        self.state.eig_max_max = f"{stats['eig_max_max']:.3e}"
+        self.state.eig_min_min = f"{stats['eig_min_min']:.3e}"
+        self.state.eig_min_max = f"{stats['eig_min_max']:.3e}"
 
         mode = self.state.display_mode
         show_streamlines = mode in ("Streamlines", "Both")
         show_glyphs = mode in ("Glyphs", "Both")
 
         self._clear_actors()
-        self._actors["beam"] = self.plotter.add_mesh(
-            mesh, color="lightgray", opacity=self.state.beam_opacity / 100,
-        )
-        self._actors["beam"].visibility = self.state.show_beam
+        try:
+            opacity = max(0.0, min(1.0, float(self.state.geometry_opacity)))
+        except (TypeError, ValueError):
+            opacity = 0.15
+        self._actors["geometry"] = self.plotter.add_mesh(mesh, color="lightgray", opacity=opacity)
+        self._actors["geometry"].visibility = bool(self.state.show_geometry)
         self._actors["bbox"] = self.plotter.add_bounding_box(color="black", line_width=1)
 
         if show_streamlines:
-            tube_t, tube_c = compute_streamline_tubes(mesh, density=int(self.state.density))
-            if tube_t.n_points > 0:
-                self._actors["tension"] = self.plotter.add_mesh(
-                    tube_t, color="#cc1515", smooth_shading=True, label="Tension (sigma1)",
-                )
-            if tube_c.n_points > 0:
-                self._actors["compression"] = self.plotter.add_mesh(
-                    tube_c, color="#1530cc", smooth_shading=True, label="Compression (sigma3)",
-                )
+            tube_max, tube_min = compute_streamline_tubes(mesh, density=int(self.state.density))
+            if tube_max.n_points > 0:
+                self._actors["max_streamlines"] = self.plotter.add_mesh(tube_max, color="#cc1515", smooth_shading=True)
+            if tube_min.n_points > 0:
+                self._actors["min_streamlines"] = self.plotter.add_mesh(tube_min, color="#1530cc", smooth_shading=True)
 
         if show_glyphs:
             tolerance = 0.15 - int(self.state.glyph_density) * 0.013
-            glyph_t, glyph_c = compute_tensor_glyphs(mesh, tolerance=max(tolerance, 0.005))
-            if glyph_t.n_points > 0:
-                self._actors["glyph_tension"] = self.plotter.add_mesh(
-                    glyph_t, color="#cc1515", line_width=3, label="Tension (sigma1)",
-                )
-            if glyph_c.n_points > 0:
-                self._actors["glyph_compression"] = self.plotter.add_mesh(
-                    glyph_c, color="#1530cc", line_width=3, label="Compression (sigma3)",
-                )
+            glyph_max, glyph_min = compute_tensor_glyphs(mesh, tolerance=max(tolerance, 0.005))
+            if glyph_max.n_points > 0:
+                self._actors["max_glyphs"] = self.plotter.add_mesh(glyph_max, color="#cc1515", line_width=3)
+            if glyph_min.n_points > 0:
+                self._actors["min_glyphs"] = self.plotter.add_mesh(glyph_min, color="#1530cc", line_width=3)
 
-        if not self._legend_added:
-            self.plotter.add_legend(bcolor="white", face="rectangle", size=(0.3, 0.15), loc="upper right")
-            self.plotter.add_axes()
+        if not self._camera_initialized:
             self.plotter.camera_position = "iso"
-            self._legend_added = True
+            self.plotter.reset_camera()
+            self._camera_initialized = True
 
         self.plotter.render()
         if self.ctrl.view_update:
@@ -131,69 +189,73 @@ class TensorViewerApp(TrameApp):
 
     def _export_animation(self, **kwargs):
         saved_timestep = int(self.state.timestep)
+        n_timesteps = len(list_timesteps(self.state.dataset_key))
 
         self.state.exporting = True
-        self.state.export_status = "Rendering frame 1/{}...".format(N_TIMESTEPS)
+        self.state.export_status = ""
         self.state.flush()
 
         frames = []
-        for i in range(N_TIMESTEPS):
+        for i in range(n_timesteps):
             self.state.timestep = i
             self._update_scene()
             frames.append(self.plotter.screenshot(return_img=True))
-            self.state.export_status = f"Rendering frame {i + 1}/{N_TIMESTEPS}..."
-            self.state.flush()
 
         out_path = os.path.join(OUTPUT_DIR, "principal_stress_animation.mp4")
         imageio.mimsave(out_path, frames, fps=4)
 
         self.state.timestep = saved_timestep
         self._update_scene()
-        self.state.export_status = f"Saved: {out_path}"
+        self.state.export_status = f"Animation saved to: {out_path}"
         self.state.exporting = False
 
     def _generate_2d_slice(self, **kwargs):
         self.state.slice_generating = True
-        self.state.slice_status = "Computing 2D slice trajectories..."
+        self.state.slice_status = ""
         self.state.flush()
 
+        field_name, association = self._current_field()
         timestep = int(self.state.timestep)
-        mesh = load_mesh(timestep)
+        mesh = load_mesh(self.state.dataset_key, timestep)
         mesh = warp_mesh(mesh, factor=float(self.state.warp_factor))
-        data = compute_2d_slice_trajectories(mesh)
 
-        y_min, y_max = data["y_min"], data["y_max"]
-        z_min, z_max = data["z_min"], data["z_max"]
-        z_fixed = data["z_fixed"]
+        try:
+            origin = (float(self.state.slice_origin_x), float(self.state.slice_origin_y), float(self.state.slice_origin_z))
+            normal = (float(self.state.slice_normal_x), float(self.state.slice_normal_y), float(self.state.slice_normal_z))
+        except (TypeError, ValueError):
+            origin, normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
+
+        data = compute_slice_trajectories(mesh, field_name, association=association, origin=origin, normal=normal)
+
+        u_min, u_max = data["u_min"], data["u_max"]
+        v_min, v_max = data["v_min"], data["v_max"]
 
         fig, ax = plt.subplots(figsize=(10, 3.2))
         ax.set_facecolor("#f5f5f5")
-        for tz, ty in data["t_lines"]:
-            ax.plot(tz, ty, color="#cc1515", lw=0.9, alpha=0.85)
-        for cz, cy in data["c_lines"]:
-            ax.plot(cz, cy, color="#1530cc", lw=0.9, alpha=0.85)
+        for lu, lv in data["max_lines"]:
+            ax.plot(lu, lv, color="#cc1515", lw=0.9, alpha=0.85)
+        for lu, lv in data["min_lines"]:
+            ax.plot(lu, lv, color="#1530cc", lw=0.9, alpha=0.85)
 
-        ax.fill_betweenx([y_min, y_max], z_fixed, z_fixed + 0.06, color="dimgray", alpha=0.9, zorder=5)
-        for yh in np.linspace(y_min, y_max, 14):
-            ax.plot([z_fixed + 0.06, z_fixed + 0.20], [yh, yh + 0.07], color="dimgray", lw=0.8, zorder=5)
-        ax.text(z_fixed + 0.22, 0, "Fixed\nWall", va="center", fontsize=8, color="dimgray", style="italic")
+        ax.plot([u_min, u_max], [v_max, v_max], "k-", lw=1.5)
+        ax.plot([u_min, u_max], [v_min, v_min], "k-", lw=1.5)
+        ax.plot([u_min, u_min], [v_min, v_max], "k-", lw=1.0)
+        ax.plot([u_max, u_max], [v_min, v_max], "k-", lw=1.0)
 
-        ax.plot([z_min, z_max], [y_max, y_max], "k-", lw=1.5)
-        ax.plot([z_min, z_max], [y_min, y_min], "k-", lw=1.5)
-        ax.plot([z_min, z_min], [y_min, y_max], "k-", lw=1.0)
-        ax.axhline(0, color="gray", lw=0.8, ls="--", alpha=0.5, zorder=1)
-        ax.text(z_min + 0.1, 0.015, "neutral axis", fontsize=7, color="gray", alpha=0.7)
-
-        ax.set_xlim(z_min - 0.15, z_max + 0.45)
-        ax.set_ylim(y_min - 0.35, y_max + 0.45)
-        ax.set_xlabel("Z — Beam Length", fontsize=10)
-        ax.set_ylabel("Y — Beam Depth", fontsize=10)
-        ax.set_title(f"Principal Stress Trajectories (X=0 slice) — timestep {timestep}", fontsize=11, fontweight="bold")
+        pad = 0.1 * max(u_max - u_min, v_max - v_min, 1e-12)
+        ax.set_xlim(u_min - pad, u_max + pad)
+        ax.set_ylim(v_min - pad, v_max + pad)
+        ax.set_xlabel("u (in-plane axis 1)", fontsize=10)
+        ax.set_ylabel("v (in-plane axis 2)", fontsize=10)
+        ax.set_title(
+            f"Principal trajectories — {field_name} — timestep {timestep}\n"
+            f"origin={origin}, normal={normal}",
+            fontsize=10, fontweight="bold",
+        )
         ax.set_aspect("equal")
         ax.legend(handles=[
-            mpatches.Patch(color="#cc1515", label="Tension (max principal)"),
-            mpatches.Patch(color="#1530cc", label="Compression (min principal)"),
-            mpatches.Patch(color="dimgray", label="Fixed wall"),
+            mpatches.Patch(color="#cc1515", label="Max principal"),
+            mpatches.Patch(color="#1530cc", label="Min principal"),
         ], loc="upper right", fontsize=8, framealpha=0.95)
         fig.tight_layout()
 
@@ -204,24 +266,49 @@ class TensorViewerApp(TrameApp):
         encoded = base64.b64encode(buf.read()).decode("ascii")
 
         self.state.slice_image_src = f"data:image/png;base64,{encoded}"
-        self.state.slice_status = f"Generated for timestep {timestep} (warp scale {self.state.warp_factor})"
+        self.state.slice_status = f"Generated for timestep {timestep}, field '{field_name}'."
         self.state.slice_generating = False
 
-    def _on_beam_visibility_change(self, **kwargs):
-        beam = self._actors.get("beam")
-        if beam is not None:
-            beam.visibility = self.state.show_beam
-            beam.prop.opacity = self.state.beam_opacity / 100
+    def _on_geometry_visibility_change(self, **kwargs):
+        geometry = self._actors.get("geometry")
+        if geometry is not None:
+            geometry.visibility = bool(self.state.show_geometry)
+            try:
+                geometry.prop.opacity = max(0.0, min(1.0, float(self.state.geometry_opacity)))
+            except (TypeError, ValueError):
+                pass
             self.plotter.render()
             if self.ctrl.view_update:
                 self.ctrl.view_update()
 
     def _build_ui(self):
-        with SinglePageWithDrawerLayout(self.server, width=320) as layout:
-            layout.title.set_text("Principal Stress Viewer")
+        with SinglePageWithDrawerLayout(self.server, width=340) as layout:
+            layout.title.set_text("Principal Tensor Viewer")
 
             with layout.drawer:
-                html.Div("Display mode", classes="text-caption mt-2 mb-1")
+                section_title("Dataset", first=True)
+                v3.VSelect(
+                    v_model=("dataset_key", self.state.dataset_key),
+                    items=("dataset_options", self._dataset_options),
+                    item_title="title",
+                    item_value="value",
+                    density="compact",
+                    hide_details=True,
+                    classes="mb-3",
+                )
+
+                section_title("Tensor field")
+                v3.VAutocomplete(
+                    v_model=("field_value", self.state.field_value),
+                    items=("field_options", self._field_options),
+                    item_title="title",
+                    item_value="value",
+                    density="compact",
+                    hide_details=True,
+                    classes="mb-3",
+                )
+
+                section_title("Display mode")
                 with v3.VBtnToggle(
                     v_model=("display_mode", "Streamlines"),
                     mandatory=True,
@@ -238,10 +325,10 @@ class TensorViewerApp(TrameApp):
 
                 v3.VDivider(classes="mb-3")
 
-                html.Div("Time & data", classes="text-caption mb-1")
+                section_title("Time & data")
                 v3.VSlider(
                     v_model=("timestep", 0),
-                    min=0, max=self.state.max_timestep, step=1,
+                    min=0, max=("max_timestep", self.state.max_timestep), step=1,
                     label="Timestep", thumb_label=True, dense=True, hide_details=True,
                     classes="mb-3",
                 )
@@ -254,7 +341,7 @@ class TensorViewerApp(TrameApp):
 
                 v3.VDivider(classes="mb-3")
 
-                html.Div("Streamlines", classes="text-caption mb-1")
+                section_title("Streamlines")
                 v3.VSlider(
                     v_model=("density", 40),
                     min=5, max=100, step=5,
@@ -262,7 +349,7 @@ class TensorViewerApp(TrameApp):
                     classes="mb-3",
                 )
 
-                html.Div("Glyphs", classes="text-caption mb-1")
+                section_title("Glyphs")
                 v3.VSlider(
                     v_model=("glyph_density", 5),
                     min=1, max=10, step=1,
@@ -272,23 +359,43 @@ class TensorViewerApp(TrameApp):
 
                 v3.VDivider(classes="mb-3")
 
-                html.Div("Beam", classes="text-caption mb-1")
+                section_title("Geometry")
                 v3.VSwitch(
-                    v_model=("show_beam", True),
-                    label="Show beam",
+                    v_model=("show_geometry", True),
+                    label="Show geometry",
                     dense=True, hide_details=True,
                     classes="mb-2",
                 )
-                v3.VSlider(
-                    v_model=("beam_opacity", 15),
-                    min=0, max=100, step=5,
-                    label="Beam opacity", thumb_label=True, dense=True, hide_details=True,
+                v3.VTextField(
+                    v_model=("geometry_opacity", 0.15),
+                    type="number",
+                    label="Opacity (0.0 - 1.0)",
+                    density="compact",
+                    hide_details=True,
+                    style="max-width: 160px;",
+                    raw_attrs=['step="0.05"', 'min="0"', 'max="1"'],
                     classes="mb-3",
                 )
 
                 v3.VDivider(classes="mb-3")
 
-                html.Div("2D Slice (X=0)", classes="text-caption mb-1")
+                section_title("2D Slice")
+                html.Div("Origin", classes="text-caption", style="opacity:0.7;")
+                with v3.VRow(dense=True, classes="mb-1", no_gutters=True):
+                    with v3.VCol():
+                        v3.VTextField(v_model=("slice_origin_x", 0.0), type="number", label="x", density="compact", hide_details=True)
+                    with v3.VCol():
+                        v3.VTextField(v_model=("slice_origin_y", 0.0), type="number", label="y", density="compact", hide_details=True)
+                    with v3.VCol():
+                        v3.VTextField(v_model=("slice_origin_z", 0.0), type="number", label="z", density="compact", hide_details=True)
+                html.Div("Normal", classes="text-caption mt-2", style="opacity:0.7;")
+                with v3.VRow(dense=True, classes="mb-2", no_gutters=True):
+                    with v3.VCol():
+                        v3.VTextField(v_model=("slice_normal_x", 1.0), type="number", label="x", density="compact", hide_details=True)
+                    with v3.VCol():
+                        v3.VTextField(v_model=("slice_normal_y", 0.0), type="number", label="y", density="compact", hide_details=True)
+                    with v3.VCol():
+                        v3.VTextField(v_model=("slice_normal_z", 0.0), type="number", label="z", density="compact", hide_details=True)
                 v3.VBtn(
                     "Generate 2D slice diagram",
                     click=self._generate_2d_slice,
@@ -297,15 +404,16 @@ class TensorViewerApp(TrameApp):
                     block=True,
                     classes="mb-2",
                 )
-                html.Div(
+                v3.VAlert(
                     "{{ slice_status }}",
-                    classes="text-caption",
-                    style="opacity:0.7; word-break: break-all;",
+                    type="success", density="compact", variant="tonal",
+                    style=("slice_status ? '' : 'display:none;'",),
+                    classes="mb-2",
                 )
 
                 v3.VDivider(classes="mb-3")
 
-                html.Div("Animation", classes="text-caption mb-1")
+                section_title("Animation")
                 v3.VBtn(
                     "Export all timesteps (mp4)",
                     click=self._export_animation,
@@ -314,10 +422,11 @@ class TensorViewerApp(TrameApp):
                     block=True,
                     classes="mb-2",
                 )
-                html.Div(
+                v3.VAlert(
                     "{{ export_status }}",
-                    classes="text-caption",
-                    style="opacity:0.7; word-break: break-all;",
+                    type="success", density="compact", variant="tonal",
+                    style=("export_status ? '' : 'display:none;'",),
+                    classes="mb-2",
                 )
 
             with layout.content:
@@ -329,7 +438,7 @@ class TensorViewerApp(TrameApp):
                             classes=("active_tab === '3d' ? 'text-primary' : ''",),
                         )
                         v3.VBtn(
-                            "2D Slice (X=0)", variant="text",
+                            "2D Slice", variant="text",
                             click="active_tab = '2d'",
                             classes=("active_tab === '2d' ? 'text-primary' : ''",),
                         )
@@ -342,20 +451,21 @@ class TensorViewerApp(TrameApp):
                             self.ctrl.view_update = view.update
 
                             with v3.VCard(
-                                style="position: absolute; left: 16px; bottom: 16px; z-index: 5; opacity: 0.92;",
+                                style="position: absolute; left: 16px; bottom: 16px; z-index: 5; opacity: 0.95;",
                                 classes="pa-2",
                             ):
-                                with v3.VCardText(classes="pa-1", style="font-size: 13px; line-height: 1.5;"):
+                                with v3.VCardText(classes="pa-2", style="font-size: 15px; line-height: 1.6;"):
+                                    html.Div("{{ field_display_name }}", style="font-weight: 700; margin-bottom: 4px;")
                                     with html.Div(classes="d-flex align-center"):
-                                        html.Div(style="width:12px;height:12px;background:#cc1515;margin-right:8px;flex-shrink:0;")
-                                        html.Div("Tension σ₁: {{ sigma1_min }} .. {{ sigma1_max }}")
+                                        html.Div(style="width:14px;height:14px;background:#cc1515;margin-right:8px;flex-shrink:0;")
+                                        html.Div("Max principal: {{ eig_max_min }} .. {{ eig_max_max }}")
                                     with html.Div(classes="d-flex align-center mt-1"):
-                                        html.Div(style="width:12px;height:12px;background:#1530cc;margin-right:8px;flex-shrink:0;")
-                                        html.Div("Compression σ₃: {{ sigma3_min }} .. {{ sigma3_max }}")
+                                        html.Div(style="width:14px;height:14px;background:#1530cc;margin-right:8px;flex-shrink:0;")
+                                        html.Div("Min principal: {{ eig_min_min }} .. {{ eig_min_max }}")
                                     html.Div(
-                                        "Tube thickness ∝ |principal stress|",
+                                        "Tube/glyph thickness ∝ |eigenvalue|",
                                         classes="mt-1",
-                                        style="font-style: italic; opacity: 0.7; font-size: 11px;",
+                                        style="font-style: italic; opacity: 0.7; font-size: 12px;",
                                     )
 
                     with html.Div(
@@ -367,7 +477,9 @@ class TensorViewerApp(TrameApp):
                                 style="max-width: 100%; border: 1px solid #ddd; background: #fff;",
                             )
                             html.Div(
-                                "Uses the current Timestep and Warp scale. Click 'Generate 2D slice diagram' in the side panel to (re)compute.",
+                                "Uses the current Timestep, Warp scale, and Tensor field. Set the slice "
+                                "Origin/Normal in the side panel, then click 'Generate 2D slice diagram'.",
                                 classes="text-caption mt-2",
                                 style="opacity: 0.7;",
                             )
+

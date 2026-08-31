@@ -4,3 +4,8 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+
+# Large additional datasets (multiple GB) - kept locally / in the user's own
+# zip backup, not committed to keep the repo a reasonable size.
+VIP-Lab-Tensors/
+VIP-Lab-Tensors.zip
