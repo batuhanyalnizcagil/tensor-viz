@@ -37,43 +37,47 @@ def assemble_tensor(raw):
 
 
 def compute_principal_directions(mesh, field_name, association="point"):
-    """Eigen-decompose the chosen tensor field at every point and store the
-    max/min principal directions and eigenvalues as new point data. Works for
-    any 6- or 9-component nodal or cell field (stress, strain, or otherwise) -
-    nothing here is specific to stress."""
+    """Eigen-decompose the chosen tensor field at every point and store all
+    three principal directions and eigenvalues (max, mid, min) as new point
+    data. Works for any 6- or 9-component nodal or cell field (stress,
+    strain, or otherwise) - nothing here is specific to stress."""
     mesh, raw = _as_point_field(mesh, field_name, association)
     tensors = assemble_tensor(raw)
 
     eigvals, eigvecs = np.linalg.eigh(tensors)
 
     vec_max = eigvecs[:, :, 2].copy()
+    vec_mid = eigvecs[:, :, 1].copy()
     vec_min = eigvecs[:, :, 0].copy()
 
     # Eigenvectors have no inherent sign; force a consistent orientation so
     # streamline integration doesn't break at sign flips.
     vec_max[vec_max[:, 2] < 0] *= -1
+    vec_mid[vec_mid[:, 2] < 0] *= -1
     vec_min[vec_min[:, 2] < 0] *= -1
 
     mesh.point_data["MaxEigen_Vector"] = vec_max
+    mesh.point_data["MidEigen_Vector"] = vec_mid
     mesh.point_data["MinEigen_Vector"] = vec_min
     mesh.point_data["eig_max"] = eigvals[:, 2]
+    mesh.point_data["eig_mid"] = eigvals[:, 1]
     mesh.point_data["eig_min"] = eigvals[:, 0]
     # Magnitude fields used to scale streamline/glyph thickness.
     mesh.point_data["eig_max_abs"] = np.abs(eigvals[:, 2])
+    mesh.point_data["eig_mid_abs"] = np.abs(eigvals[:, 1])
     mesh.point_data["eig_min_abs"] = np.abs(eigvals[:, 0])
     return mesh
 
 
 def get_field_stats(mesh):
-    """Min/max of the max/min principal eigenvalues over the whole field."""
-    e_max = mesh.point_data["eig_max"]
-    e_min = mesh.point_data["eig_min"]
-    return {
-        "eig_max_min": float(e_max.min()),
-        "eig_max_max": float(e_max.max()),
-        "eig_min_min": float(e_min.min()),
-        "eig_min_max": float(e_min.max()),
-    }
+    """Min/max of each of the three principal eigenvalues over the whole
+    field."""
+    stats = {}
+    for key, arr_name in (("max", "eig_max"), ("mid", "eig_mid"), ("min", "eig_min")):
+        arr = mesh.point_data[arr_name]
+        stats[f"eig_{key}_min"] = float(arr.min())
+        stats[f"eig_{key}_max"] = float(arr.max())
+    return stats
 
 
 def validate_normal(normal, tol=1e-9):

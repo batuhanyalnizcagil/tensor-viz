@@ -3,6 +3,16 @@ import pyvista as pv
 
 from tensor_viz.tensor_analysis import orthonormal_basis
 
+# The three principal components a user can selectively show. Kept as a
+# shared table (rather than duplicating branches per component in each
+# function below) since streamlines, glyphs, and the UI legend all need the
+# same vector/magnitude field names, color, and label per component.
+EIGEN_COMPONENTS = {
+    "max": {"vector": "MaxEigen_Vector", "abs": "eig_max_abs", "color": "#cc1515", "label": "Max principal"},
+    "mid": {"vector": "MidEigen_Vector", "abs": "eig_mid_abs", "color": "#1f9e4a", "label": "Mid principal"},
+    "min": {"vector": "MinEigen_Vector", "abs": "eig_min_abs", "color": "#1530cc", "label": "Min principal"},
+}
+
 
 def _mesh_footprint_on_plane(mesh, origin, e1, e2):
     """Extent of the mesh's bounding box when projected onto the plane
@@ -23,11 +33,12 @@ def _mesh_footprint_on_plane(mesh, origin, e1, e2):
 
 
 def compute_streamline_tubes(
-    mesh, origin, normal, density=40, max_length=None, base_radius=None,
-    radius_factor=3.0, edge_padding=0.05,
+    mesh, origin, normal, components=("max", "min"), density=40,
+    max_length=None, base_radius=None, radius_factor=3.0, edge_padding=0.05,
 ):
     """Seed streamlines from a user-defined plane (origin, normal) and trace
-    3D streamlines along the max/min principal-eigenvector fields.
+    3D streamlines along whichever principal-eigenvector fields are selected
+    in `components` (any subset of "max", "mid", "min").
 
     The seed plane's extent is fit to the mesh's own footprint when
     projected onto that plane (see _mesh_footprint_on_plane), plus a small
@@ -42,18 +53,22 @@ def compute_streamline_tubes(
     resolution is its square root, so seed count stays roughly proportional
     to the slider instead of growing quadratically with it.
 
-    Tube radius varies with the local eigenvalue magnitude (eig_max_abs /
-    eig_min_abs), interpolated onto the streamline by the tracer, so larger
-    eigenvalues render as visibly thicker tubes.
+    Tube radius varies with the local eigenvalue magnitude of that
+    component, interpolated onto the streamline by the tracer. VTK's tube
+    filter scales radius from each scalar array's own min/max, so this
+    already looks comparable across components even when e.g. the min
+    principal values are orders of magnitude smaller than the max ones -
+    no extra normalization needed here.
 
     max_length and base_radius default to fractions of the mesh's own
     bounding-box diagonal (mesh.length) rather than fixed absolute values,
     so the same defaults look reasonable whether the mesh spans millimeters
     (a battery cell) or meters (a beam).
 
-    Returns (tube_max, tube_min, seed_points): seed_points is the raw seed
-    grid, returned so the caller can render it and show the user exactly
-    where the streamlines start."""
+    Returns (tubes, seed_points): tubes is a dict {component_key: tube_mesh}
+    for each requested component; seed_points is the raw seed grid,
+    returned so the caller can render it and show the user exactly where
+    the streamlines start."""
     e1, e2 = orthonormal_basis(normal)
 
     bbox_diag = mesh.length
@@ -74,57 +89,55 @@ def compute_streamline_tubes(
     seed_points = origin + uu.ravel()[:, None] * e1 + vv.ravel()[:, None] * e2
     seed_plane = pv.PolyData(seed_points)
 
-    stream_max = mesh.streamlines_from_source(
-        seed_plane, vectors="MaxEigen_Vector", max_length=max_length,
-        integration_direction="both",
-    )
-    stream_min = mesh.streamlines_from_source(
-        seed_plane, vectors="MinEigen_Vector", max_length=max_length,
-        integration_direction="both",
-    )
-
-    tube_max = (
-        stream_max.tube(radius=base_radius, scalars="eig_max_abs", radius_factor=radius_factor)
-        if stream_max.n_points > 0 else stream_max
-    )
-    tube_min = (
-        stream_min.tube(radius=base_radius, scalars="eig_min_abs", radius_factor=radius_factor)
-        if stream_min.n_points > 0 else stream_min
-    )
-    return tube_max, tube_min, seed_plane
+    tubes = {}
+    for key in components:
+        comp = EIGEN_COMPONENTS[key]
+        stream = mesh.streamlines_from_source(
+            seed_plane, vectors=comp["vector"], max_length=max_length,
+            integration_direction="both",
+        )
+        tubes[key] = (
+            stream.tube(radius=base_radius, scalars=comp["abs"], radius_factor=radius_factor)
+            if stream.n_points > 0 else stream
+        )
+    return tubes, seed_plane
 
 
-def compute_tensor_glyphs(mesh, tolerance=0.05, target_length=None):
+def compute_tensor_glyphs(mesh, components=("max", "min"), tolerance=0.05, target_length=None):
     """Principal-direction cross glyphs: at a spatially thinned set of nodes,
-    draw a line segment along the max-eigenvector direction and one along the
-    min-eigenvector direction, each scaled by its local eigenvalue magnitude.
+    draw a line segment along each selected principal direction, scaled by
+    its local eigenvalue magnitude.
+
+    Each component gets its own scale factor derived from its own max
+    magnitude, rather than one factor shared across components - sharing a
+    factor (e.g. picking the larger of max/min magnitudes) would make
+    whichever component has the smaller magnitude effectively invisible
+    whenever the two differ by orders of magnitude, which is common for
+    max vs. min principal values.
 
     tolerance is the vtkGlyph3D point-merging distance as a fraction of the
     bounding box diagonal (smaller = more glyphs). target_length is the
-    world-space length of the largest glyph; by default it's a fraction of
-    the mesh's own bounding-box diagonal (mesh.length) so glyphs scale
-    correctly regardless of the mesh's physical units."""
+    world-space length of each component's largest glyph; by default it's a
+    fraction of the mesh's own bounding-box diagonal (mesh.length) so glyphs
+    scale correctly regardless of the mesh's physical units.
+
+    Returns a dict {component_key: glyph_mesh} for each requested
+    component."""
     bbox_diag = mesh.length
     if target_length is None:
         target_length = 0.08 * bbox_diag
 
-    max_mag = max(
-        float(mesh.point_data["eig_max_abs"].max()),
-        float(mesh.point_data["eig_min_abs"].max()),
-    )
-    if max_mag < 1e-12:
-        empty = pv.PolyData()
-        return empty, empty
-
-    factor = target_length / max_mag
     line = pv.Line(pointa=(-0.5, 0.0, 0.0), pointb=(0.5, 0.0, 0.0))
-
-    glyph_max = mesh.glyph(
-        orient="MaxEigen_Vector", scale="eig_max_abs", factor=factor,
-        geom=line, tolerance=tolerance,
-    )
-    glyph_min = mesh.glyph(
-        orient="MinEigen_Vector", scale="eig_min_abs", factor=factor,
-        geom=line, tolerance=tolerance,
-    )
-    return glyph_max, glyph_min
+    glyphs = {}
+    for key in components:
+        comp = EIGEN_COMPONENTS[key]
+        max_mag = float(mesh.point_data[comp["abs"]].max())
+        if max_mag < 1e-12:
+            glyphs[key] = pv.PolyData()
+            continue
+        factor = target_length / max_mag
+        glyphs[key] = mesh.glyph(
+            orient=comp["vector"], scale=comp["abs"], factor=factor,
+            geom=line, tolerance=tolerance,
+        )
+    return glyphs
