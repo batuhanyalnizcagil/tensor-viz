@@ -22,6 +22,7 @@ from tensor_viz.tensor_analysis import (
     compute_principal_directions,
     compute_slice_trajectories,
     get_field_stats,
+    validate_normal,
 )
 from tensor_viz.visualization import compute_streamline_tubes, compute_tensor_glyphs
 
@@ -48,6 +49,7 @@ class TensorViewerApp(TrameApp):
         self.plotter.add_axes()
         self._actors = {}
         self._camera_initialized = False
+        self._current_mesh_length = 1.0
 
         self._dataset_options = [{"title": k, "value": k} for k in list_datasets()]
         default_dataset = list_datasets()[0]
@@ -77,17 +79,39 @@ class TensorViewerApp(TrameApp):
         self.state.slice_normal_x = 1.0
         self.state.slice_normal_y = 0.0
         self.state.slice_normal_z = 0.0
+        self.state.slice_normal_error = ""
+        self.state.slice_status_type = "success"
+        self.state.show_slice_plane = True
+        self.state.seed_origin_x = 0.0
+        self.state.seed_origin_y = 0.0
+        self.state.seed_origin_z = 0.0
+        self.state.seed_normal_x = 0.0
+        self.state.seed_normal_y = 1.0
+        self.state.seed_normal_z = 0.0
+        self.state.seed_normal_error = ""
+        self.state.show_seed_plane = True
         self.state.scene_loading = False
 
         self._refresh_dataset_metadata()
         self._build_ui()
         self._update_scene()
 
-        for var in ("timestep", "density", "warp_factor", "display_mode", "glyph_density", "field_value"):
+        for var in (
+            "timestep", "density", "warp_factor", "display_mode", "glyph_density", "field_value",
+            "seed_origin_x", "seed_origin_y", "seed_origin_z",
+            "seed_normal_x", "seed_normal_y", "seed_normal_z",
+        ):
             self.state.change(var)(self._on_scene_input_change)
         self.state.change("show_geometry")(self._on_geometry_visibility_change)
         self.state.change("geometry_opacity")(self._on_geometry_visibility_change)
+        self.state.change("show_seed_plane")(self._on_seed_plane_visibility_change)
         self.state.change("dataset_key")(self._on_dataset_change)
+        for var in (
+            "slice_origin_x", "slice_origin_y", "slice_origin_z",
+            "slice_normal_x", "slice_normal_y", "slice_normal_z",
+            "show_slice_plane",
+        ):
+            self.state.change(var)(self._on_slice_plane_change)
 
     def _refresh_dataset_metadata(self):
         """(Re)discover timesteps and tensor fields for the currently
@@ -111,7 +135,9 @@ class TensorViewerApp(TrameApp):
         center = probe_mesh.center
 
         with self.state.suppress_change_listeners(
-            "timestep", "field_value", "slice_origin_x", "slice_origin_y", "slice_origin_z",
+            "timestep", "field_value",
+            "slice_origin_x", "slice_origin_y", "slice_origin_z",
+            "seed_origin_x", "seed_origin_y", "seed_origin_z",
         ):
             self.state.max_timestep = n_timesteps - 1
             self.state.timestep = 0
@@ -120,6 +146,9 @@ class TensorViewerApp(TrameApp):
             self.state.slice_origin_x = round(float(center[0]), 6)
             self.state.slice_origin_y = round(float(center[1]), 6)
             self.state.slice_origin_z = round(float(center[2]), 6)
+            self.state.seed_origin_x = round(float(center[0]), 6)
+            self.state.seed_origin_y = round(float(center[1]), 6)
+            self.state.seed_origin_z = round(float(center[2]), 6)
 
     async def _on_dataset_change(self, **kwargs):
         # Heavy meshes (e.g. the heart, ~674k points) take a long time to
@@ -169,9 +198,25 @@ class TensorViewerApp(TrameApp):
         stats = get_field_stats(mesh)
 
         mode = self.state.display_mode
-        tube_max = tube_min = glyph_max = glyph_min = None
+        tube_max = tube_min = glyph_max = glyph_min = seed_points = None
+        seed_normal_error = ""
         if mode in ("Streamlines", "Both"):
-            tube_max, tube_min = compute_streamline_tubes(mesh, density=int(self.state.density))
+            try:
+                seed_origin = (
+                    float(self.state.seed_origin_x), float(self.state.seed_origin_y), float(self.state.seed_origin_z),
+                )
+                seed_normal = (
+                    float(self.state.seed_normal_x), float(self.state.seed_normal_y), float(self.state.seed_normal_z),
+                )
+            except (TypeError, ValueError):
+                seed_normal_error = "Enter valid numeric seed plane origin/normal values."
+            else:
+                try:
+                    tube_max, tube_min, seed_points = compute_streamline_tubes(
+                        mesh, origin=seed_origin, normal=seed_normal, density=int(self.state.density),
+                    )
+                except ValueError as exc:
+                    seed_normal_error = str(exc)
         if mode in ("Glyphs", "Both"):
             tolerance = max(0.15 - int(self.state.glyph_density) * 0.013, 0.005)
             glyph_max, glyph_min = compute_tensor_glyphs(mesh, tolerance=tolerance)
@@ -180,19 +225,28 @@ class TensorViewerApp(TrameApp):
             "field_name": field_name, "mesh": mesh, "stats": stats,
             "tube_max": tube_max, "tube_min": tube_min,
             "glyph_max": glyph_max, "glyph_min": glyph_min,
+            "seed_points": seed_points, "seed_normal_error": seed_normal_error,
         }
 
-    def _apply_scene_data(self, data):
+    def _apply_scene_data(self, data, push_view=True):
         """Push precomputed data into the plotter and render. Must run on
-        the main thread (see _compute_scene_data)."""
+        the main thread (see _compute_scene_data).
+
+        push_view=False skips the live image push to the browser (still
+        renders the offscreen buffer, e.g. for a screenshot) - used by the
+        mp4 export loop, which otherwise fires one image push per frame in
+        rapid succession and floods the websocket faster than the browser
+        can drain it, eventually resetting the connection mid-export."""
         self.state.field_display_name = data["field_name"]
         stats = data["stats"]
         self.state.eig_max_min = f"{stats['eig_max_min']:.3e}"
         self.state.eig_max_max = f"{stats['eig_max_max']:.3e}"
         self.state.eig_min_min = f"{stats['eig_min_min']:.3e}"
         self.state.eig_min_max = f"{stats['eig_min_max']:.3e}"
+        self.state.seed_normal_error = data.get("seed_normal_error", "")
 
         mesh = data["mesh"]
+        self._current_mesh_length = mesh.length
         self._clear_actors()
         try:
             opacity = max(0.0, min(1.0, float(self.state.geometry_opacity)))
@@ -214,13 +268,26 @@ class TensorViewerApp(TrameApp):
         if glyph_min is not None and glyph_min.n_points > 0:
             self._actors["min_glyphs"] = self.plotter.add_mesh(glyph_min, color="#1530cc", line_width=3)
 
+        seed_points = data.get("seed_points")
+        if seed_points is not None and seed_points.n_points > 0:
+            self._actors["seed_points"] = self.plotter.add_mesh(
+                seed_points, style="points", point_size=6, color="black",
+                render_points_as_spheres=True, opacity=0.6,
+            )
+            self._actors["seed_points"].visibility = bool(self.state.show_seed_plane)
+
+        # _clear_actors() above wiped the slice-plane preview too - rebuild
+        # it here (without its own render pass, since the render below
+        # covers it) so it stays visible across every scene recompute.
+        self._update_slice_plane_actor(render=False)
+
         if not self._camera_initialized:
             self.plotter.camera_position = "iso"
             self.plotter.reset_camera()
             self._camera_initialized = True
 
         self.plotter.render()
-        if self.ctrl.view_update:
+        if push_view and self.ctrl.view_update:
             self.ctrl.view_update()
 
     def _update_scene(self):
@@ -238,7 +305,12 @@ class TensorViewerApp(TrameApp):
         self.state.flush()
 
     async def _export_animation(self, **kwargs):
+        # scene_loading=True for the whole export (not just `exporting`)
+        # disables the other heavy-recompute controls (dataset, field, warp,
+        # seed plane, ...) too - touching any of them mid-export would spawn
+        # another concurrent recompute racing on the same plotter/actors.
         self.state.exporting = True
+        self.state.scene_loading = True
         self.state.export_status = ""
         self.state.flush()
         loop = asyncio.get_event_loop()
@@ -246,29 +318,45 @@ class TensorViewerApp(TrameApp):
         saved_timestep = int(self.state.timestep)
         n_timesteps = len(list_timesteps(self.state.dataset_key))
 
-        frames = []
-        for i in range(n_timesteps):
-            self.state.timestep = i
-            # Compute (safe off-thread) and apply/screenshot (main thread
-            # only - see _compute_scene_data) for each frame in turn; the
-            # await between frames also gives the "Rendering frame i/N"
-            # status a chance to actually reach the browser.
+        try:
+            frames = []
+            for i in range(n_timesteps):
+                # timestep is itself in _on_scene_input_change's watched
+                # list; writing it unsuppressed would fire that handler too,
+                # spawning a second concurrent recompute for the same frame
+                # that races with this loop's own compute/apply calls.
+                with self.state.suppress_change_listeners("timestep"):
+                    self.state.timestep = i
+                # Compute (safe off-thread) and apply/screenshot (main thread
+                # only - see _compute_scene_data) for each frame in turn; the
+                # await between frames also gives the "Rendering frame i/N"
+                # status a chance to actually reach the browser.
+                data = await loop.run_in_executor(None, self._compute_scene_data)
+                # push_view=False: the offscreen render (for the screenshot
+                # below) still happens, but the live 3D view in the browser
+                # isn't pushed for every frame - doing so floods the
+                # websocket faster than the browser can drain it and resets
+                # the connection partway through export.
+                self._apply_scene_data(data, push_view=False)
+                frames.append(self.plotter.screenshot(return_img=True))
+                self.state.export_status = f"Rendering frame {i + 1}/{n_timesteps}..."
+                self.state.flush()
+
+            with self.state.suppress_change_listeners("timestep"):
+                self.state.timestep = saved_timestep
             data = await loop.run_in_executor(None, self._compute_scene_data)
             self._apply_scene_data(data)
-            frames.append(self.plotter.screenshot(return_img=True))
-            self.state.export_status = f"Rendering frame {i + 1}/{n_timesteps}..."
+
+            out_path = os.path.join(OUTPUT_DIR, "principal_stress_animation.mp4")
+            await loop.run_in_executor(None, lambda: imageio.mimsave(out_path, frames, fps=4))
+
+            self.state.export_status = f"Animation saved to: {out_path}"
+        except Exception as exc:
+            self.state.export_status = f"Export failed: {exc}"
+        finally:
+            self.state.exporting = False
+            self.state.scene_loading = False
             self.state.flush()
-
-        self.state.timestep = saved_timestep
-        data = await loop.run_in_executor(None, self._compute_scene_data)
-        self._apply_scene_data(data)
-
-        out_path = os.path.join(OUTPUT_DIR, "principal_stress_animation.mp4")
-        await loop.run_in_executor(None, lambda: imageio.mimsave(out_path, frames, fps=4))
-
-        self.state.export_status = f"Animation saved to: {out_path}"
-        self.state.exporting = False
-        self.state.flush()
 
     async def _generate_2d_slice(self, **kwargs):
         self.state.slice_generating = True
@@ -286,9 +374,12 @@ class TensorViewerApp(TrameApp):
                 origin = (float(self.state.slice_origin_x), float(self.state.slice_origin_y), float(self.state.slice_origin_z))
                 normal = (float(self.state.slice_normal_x), float(self.state.slice_normal_y), float(self.state.slice_normal_z))
             except (TypeError, ValueError):
-                origin, normal = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0)
+                return None, timestep, field_name, "Enter valid numeric origin/normal values."
 
-            data = compute_slice_trajectories(mesh, field_name, association=association, origin=origin, normal=normal)
+            try:
+                data = compute_slice_trajectories(mesh, field_name, association=association, origin=origin, normal=normal)
+            except ValueError as exc:
+                return None, timestep, field_name, str(exc)
 
             u_min, u_max = data["u_min"], data["u_max"]
             v_min, v_max = data["v_min"], data["v_max"]
@@ -327,11 +418,16 @@ class TensorViewerApp(TrameApp):
             plt.close(fig)
             buf.seek(0)
             encoded = base64.b64encode(buf.read()).decode("ascii")
-            return encoded, timestep, field_name
+            return encoded, timestep, field_name, None
 
-        encoded, timestep, field_name = await loop.run_in_executor(None, _work)
-        self.state.slice_image_src = f"data:image/png;base64,{encoded}"
-        self.state.slice_status = f"Generated for timestep {timestep}, field '{field_name}'."
+        encoded, timestep, field_name, error = await loop.run_in_executor(None, _work)
+        if error:
+            self.state.slice_status = error
+            self.state.slice_status_type = "error"
+        else:
+            self.state.slice_image_src = f"data:image/png;base64,{encoded}"
+            self.state.slice_status = f"Generated for timestep {timestep}, field '{field_name}'."
+            self.state.slice_status_type = "success"
         self.state.slice_generating = False
         self.state.flush()
 
@@ -346,6 +442,59 @@ class TensorViewerApp(TrameApp):
             self.plotter.render()
             if self.ctrl.view_update:
                 self.ctrl.view_update()
+
+    def _on_seed_plane_visibility_change(self, **kwargs):
+        seed_points = self._actors.get("seed_points")
+        if seed_points is not None:
+            seed_points.visibility = bool(self.state.show_seed_plane)
+            self.plotter.render()
+            if self.ctrl.view_update:
+                self.ctrl.view_update()
+
+    def _update_slice_plane_actor(self, render=True):
+        """(Re)build the translucent preview plane showing where the 2D
+        slice cut currently sits in 3D, so the user doesn't have to guess
+        or generate the 2D diagram just to see where it will cut. Cheap
+        (just a small pv.Plane), so it runs synchronously on the main
+        thread rather than through the background-thread pipeline used for
+        the heavy tensor/streamline computation."""
+        if "slice_plane" in self._actors:
+            self.plotter.remove_actor(self._actors["slice_plane"])
+            del self._actors["slice_plane"]
+
+        if not self.state.show_slice_plane:
+            self.state.slice_normal_error = ""
+        else:
+            try:
+                origin = (float(self.state.slice_origin_x), float(self.state.slice_origin_y), float(self.state.slice_origin_z))
+                normal = (float(self.state.slice_normal_x), float(self.state.slice_normal_y), float(self.state.slice_normal_z))
+            except (TypeError, ValueError):
+                self.state.slice_normal_error = "Enter valid numeric origin/normal values."
+            else:
+                try:
+                    validate_normal(normal)
+                except ValueError as exc:
+                    self.state.slice_normal_error = str(exc)
+                else:
+                    self.state.slice_normal_error = ""
+                    # Size from the current mesh's own bounding-box diagonal,
+                    # not self.plotter.bounds: VTK's visible-prop bounds don't
+                    # reliably shrink after remove_actor(), so sizing from the
+                    # scene's bounds would let this very plane's previous size
+                    # leak into the next one and compound on every toggle.
+                    size = max(self._current_mesh_length * 0.9, 1e-6)
+                    plane = pv.Plane(center=origin, direction=normal, i_size=size, j_size=size)
+                    self._actors["slice_plane"] = self.plotter.add_mesh(
+                        plane, color="#ffb300", opacity=0.25, show_edges=True, edge_color="#ffb300",
+                    )
+
+        if render:
+            self.plotter.render()
+            if self.ctrl.view_update:
+                self.ctrl.view_update()
+
+    def _on_slice_plane_change(self, **kwargs):
+        self._update_slice_plane_actor(render=True)
 
     def _build_ui(self):
         with SinglePageWithDrawerLayout(self.server, width=340) as layout:
@@ -406,16 +555,46 @@ class TensorViewerApp(TrameApp):
                     v_model=("warp_factor", 1.0),
                     min=0, max=3, step=0.25,
                     label="Warp scale", thumb_label=True, dense=True, hide_details=True,
+                    disabled=("scene_loading", False),
                     classes="mb-3",
                 )
 
                 v3.VDivider(classes="mb-3")
 
                 section_title("Streamlines")
+                v3.VSwitch(
+                    v_model=("show_seed_plane", True),
+                    label="Show seed plane",
+                    dense=True, hide_details=True,
+                    classes="mb-2",
+                )
+                html.Div("Seed plane origin", classes="text-caption", style="opacity:0.7;")
+                with v3.VRow(dense=True, classes="mb-1", no_gutters=True):
+                    with v3.VCol():
+                        v3.VTextField(v_model=("seed_origin_x", 0.0), type="number", label="x", density="compact", hide_details=True, disabled=("scene_loading", False))
+                    with v3.VCol():
+                        v3.VTextField(v_model=("seed_origin_y", 0.0), type="number", label="y", density="compact", hide_details=True, disabled=("scene_loading", False))
+                    with v3.VCol():
+                        v3.VTextField(v_model=("seed_origin_z", 0.0), type="number", label="z", density="compact", hide_details=True, disabled=("scene_loading", False))
+                html.Div("Seed plane normal", classes="text-caption mt-2", style="opacity:0.7;")
+                with v3.VRow(dense=True, classes="mb-2", no_gutters=True):
+                    with v3.VCol():
+                        v3.VTextField(v_model=("seed_normal_x", 0.0), type="number", label="x", density="compact", hide_details=True, disabled=("scene_loading", False))
+                    with v3.VCol():
+                        v3.VTextField(v_model=("seed_normal_y", 1.0), type="number", label="y", density="compact", hide_details=True, disabled=("scene_loading", False))
+                    with v3.VCol():
+                        v3.VTextField(v_model=("seed_normal_z", 0.0), type="number", label="z", density="compact", hide_details=True, disabled=("scene_loading", False))
+                v3.VAlert(
+                    "{{ seed_normal_error }}",
+                    type="error", density="compact", variant="tonal",
+                    style=("seed_normal_error ? '' : 'display:none;'",),
+                    classes="mb-2",
+                )
                 v3.VSlider(
                     v_model=("density", 40),
                     min=5, max=100, step=5,
                     label="Seed density", thumb_label=True, dense=True, hide_details=True,
+                    disabled=("scene_loading", False),
                     classes="mb-3",
                 )
 
@@ -424,6 +603,7 @@ class TensorViewerApp(TrameApp):
                     v_model=("glyph_density", 5),
                     min=1, max=10, step=1,
                     label="Glyph density", thumb_label=True, dense=True, hide_details=True,
+                    disabled=("scene_loading", False),
                     classes="mb-3",
                 )
 
@@ -450,6 +630,12 @@ class TensorViewerApp(TrameApp):
                 v3.VDivider(classes="mb-3")
 
                 section_title("2D Slice")
+                v3.VSwitch(
+                    v_model=("show_slice_plane", True),
+                    label="Show slice plane in 3D",
+                    dense=True, hide_details=True,
+                    classes="mb-2",
+                )
                 html.Div("Origin", classes="text-caption", style="opacity:0.7;")
                 with v3.VRow(dense=True, classes="mb-1", no_gutters=True):
                     with v3.VCol():
@@ -466,6 +652,12 @@ class TensorViewerApp(TrameApp):
                         v3.VTextField(v_model=("slice_normal_y", 0.0), type="number", label="y", density="compact", hide_details=True)
                     with v3.VCol():
                         v3.VTextField(v_model=("slice_normal_z", 0.0), type="number", label="z", density="compact", hide_details=True)
+                v3.VAlert(
+                    "{{ slice_normal_error }}",
+                    type="error", density="compact", variant="tonal",
+                    style=("slice_normal_error ? '' : 'display:none;'",),
+                    classes="mb-2",
+                )
                 v3.VBtn(
                     "Generate 2D slice diagram",
                     click=self._generate_2d_slice,
@@ -476,7 +668,7 @@ class TensorViewerApp(TrameApp):
                 )
                 v3.VAlert(
                     "{{ slice_status }}",
-                    type="success", density="compact", variant="tonal",
+                    type=("slice_status_type", "success"), density="compact", variant="tonal",
                     style=("slice_status ? '' : 'display:none;'",),
                     classes="mb-2",
                 )
@@ -534,6 +726,11 @@ class TensorViewerApp(TrameApp):
                                         html.Div("Min principal: {{ eig_min_min }} .. {{ eig_min_max }}")
                                     html.Div(
                                         "Tube/glyph thickness ∝ |eigenvalue|",
+                                        classes="mt-1",
+                                        style="font-style: italic; opacity: 0.7; font-size: 12px;",
+                                    )
+                                    html.Div(
+                                        "Black dots: streamline seed plane. Orange plane: 2D slice cut.",
                                         classes="mt-1",
                                         style="font-style: italic; opacity: 0.7; font-size: 12px;",
                                     )

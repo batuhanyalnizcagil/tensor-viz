@@ -76,9 +76,24 @@ def get_field_stats(mesh):
     }
 
 
-def _orthonormal_basis(normal):
-    """Two unit vectors spanning the plane perpendicular to `normal`."""
+def validate_normal(normal, tol=1e-9):
+    """Raise ValueError with a clear message if `normal` is zero-length (or
+    contains non-finite values), rather than letting a silent divide-by-zero
+    produce NaNs or an empty result further down the pipeline. Shared by the
+    2D slice and the streamline seed plane, since both take a user-entered
+    normal vector."""
     n = np.asarray(normal, dtype=np.float64)
+    if n.shape != (3,) or not np.all(np.isfinite(n)) or np.linalg.norm(n) < tol:
+        raise ValueError("Normal vector cannot be zero-length. Enter a non-zero direction.")
+    return n
+
+
+def orthonormal_basis(normal):
+    """Two unit vectors spanning the plane perpendicular to `normal`. Public
+    (not just used internally for the 2D slice) since the streamline seed
+    plane also needs to project the mesh onto a plane's local axes to size
+    itself correctly."""
+    n = validate_normal(normal)
     n = n / np.linalg.norm(n)
     helper = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
     e1 = np.cross(n, helper)
@@ -103,7 +118,7 @@ def compute_slice_trajectories(
     overshoots the whole domain in a single step and every seed produces an
     empty trajectory."""
     mesh, _ = _as_point_field(mesh, field_name, association)
-    e1, e2 = _orthonormal_basis(normal)
+    e1, e2 = orthonormal_basis(normal)
 
     sl = mesh.slice(normal=normal, origin=origin)
     raw_sl = sl.point_data[field_name].astype(np.float64)
