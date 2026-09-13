@@ -1,0 +1,9 @@
+Short description (for LNM homepage)
+
+An interactive browser-based tool for visualizing the principal directions of stress and strain
+tensor fields from five different 4C finite element simulations (a cantilever beam, lithium metal,
+a battery cell, an artery, and a heart), as streamlines, oriented glyphs, and arbitrary two
+dimensional slice trajectory diagrams.
+
+Software used: Python, trame, PyVista, VTK, NumPy, SciPy, Matplotlib, LaTeX. Development was
+assisted by Claude (Anthropic).

@@ -10,3 +10,7 @@ dist/
 # zip backup, not committed to keep the repo a reasonable size.
 VIP-Lab-Tensors/
 VIP-Lab-Tensors.zip
+
+# Scratch output of the app's own mp4 export button - recreated on demand,
+# and the deliverable copy already lives in visualization_result/.
+outputs/

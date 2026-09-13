@@ -122,8 +122,13 @@ cantilever-beam/          Original single-dataset FE result data (11 steps),
 VIP-Lab-Tensors/          5-dataset collection used by the app (not included
                           in the repo — see Data above); gitignored
 legacy_scripts/           Earlier standalone iterations, kept for reference
-outputs/                  Generated images/animations (regenerable)
-presentation/             Reproduction guide PDF + source figures
+outputs/                  mp4 export written by the app's own "Export all
+                          timesteps" button (regenerable, gitignored)
+visualization_result/     Deliverable figures, animation, and short
+                          description for the course submission
+Report.pdf                Project report (source and figure-generation
+                          scripts are in a separate presentation/ folder,
+                          kept outside this repo)
 ```
 
 ## Notes
