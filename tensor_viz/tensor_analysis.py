@@ -36,6 +36,25 @@ def assemble_tensor(raw):
     raise ValueError(f"Unsupported tensor field with {n_components} components (expected 6 or 9)")
 
 
+def _consistent_sign(vec):
+    """Flip each row of `vec` (N, 3) so its own largest-magnitude component
+    is positive. An eigenvector's sign is mathematically arbitrary, and
+    adjacent mesh points can land on opposite signs of the same direction;
+    left alone this breaks streamline integration, which needs a locally
+    consistent vector field to follow.
+
+    Picking the sign from each vector's own dominant axis, rather than a
+    fixed global axis such as z, keeps this well-defined for any mesh
+    orientation: a fixed axis flips essentially at random (on floating-point
+    noise) for any geometry or field whose principal directions happen to
+    lie mostly in the plane perpendicular to that axis, which a hardcoded
+    axis has no way to detect ahead of time."""
+    dominant = np.argmax(np.abs(vec), axis=1)
+    sign = np.sign(vec[np.arange(len(vec)), dominant])
+    sign[sign == 0] = 1.0
+    return vec * sign[:, None]
+
+
 def compute_principal_directions(mesh, field_name, association="point"):
     """Eigen-decompose the chosen tensor field at every point and store all
     three principal directions and eigenvalues (max, mid, min) as new point
@@ -46,15 +65,9 @@ def compute_principal_directions(mesh, field_name, association="point"):
 
     eigvals, eigvecs = np.linalg.eigh(tensors)
 
-    vec_max = eigvecs[:, :, 2].copy()
-    vec_mid = eigvecs[:, :, 1].copy()
-    vec_min = eigvecs[:, :, 0].copy()
-
-    # Eigenvectors have no inherent sign; force a consistent orientation so
-    # streamline integration doesn't break at sign flips.
-    vec_max[vec_max[:, 2] < 0] *= -1
-    vec_mid[vec_mid[:, 2] < 0] *= -1
-    vec_min[vec_min[:, 2] < 0] *= -1
+    vec_max = _consistent_sign(eigvecs[:, :, 2].copy())
+    vec_mid = _consistent_sign(eigvecs[:, :, 1].copy())
+    vec_min = _consistent_sign(eigvecs[:, :, 0].copy())
 
     mesh.point_data["MaxEigen_Vector"] = vec_max
     mesh.point_data["MidEigen_Vector"] = vec_mid

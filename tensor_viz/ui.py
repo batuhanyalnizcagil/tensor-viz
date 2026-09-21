@@ -51,6 +51,23 @@ class TensorViewerApp(TrameApp):
         self._actors = {}
         self._camera_initialized = False
         self._current_mesh_length = 1.0
+        self._current_mesh = None
+        # Serializes every heavy recompute (dataset switch, apply-changes,
+        # export) against self.plotter. The client-side "disabled" bindings
+        # on the controls that trigger these are only a convenience - two
+        # triggers fired close enough together (e.g. clicking a dataset then
+        # immediately Apply, before the first finishes) can otherwise start
+        # two overlapping self.plotter.clear/add_mesh/render sequences,
+        # leaving actors from one dataset mixed with a camera reset computed
+        # for another. An asyncio.Lock makes the second wait for the first
+        # instead of interleaving with it.
+        #
+        # Created lazily (see _get_scene_lock) rather than here: asyncio.Lock
+        # binds to whatever event loop is current at construction time, and
+        # __init__ runs before self.server.start() puts trame's own loop
+        # running - a lock built here would silently bind to the wrong loop
+        # and only fail once two triggers actually contended for it.
+        self._scene_lock = None
         # Cache raw-loaded and eigen-decomposed meshes so that interactions
         # which don't actually change the dataset/timestep/field (seed
         # plane, density, warp scale, eigenvalue selection, ...) don't
@@ -69,7 +86,9 @@ class TensorViewerApp(TrameApp):
         self.state.dataset_options = self._dataset_options
 
         self.state.timestep = 0
+        self.state.pending_timestep = 0
         self.state.density = 40
+        self.state.pending_density = 40
         self.state.field_display_name = "-"
         self.state.eig_max_min = self.state.eig_max_max = "-"
         self.state.eig_mid_min = self.state.eig_mid_max = "-"
@@ -84,8 +103,10 @@ class TensorViewerApp(TrameApp):
         self.state.show_geometry = True
         self.state.geometry_opacity = 0.15
         self.state.warp_factor = 1.0
+        self.state.pending_warp_factor = 1.0
         self.state.display_mode = "Streamlines"
         self.state.glyph_density = 5
+        self.state.pending_glyph_density = 5
         self.state.export_status = ""
         self.state.exporting = False
         self.state.active_tab = "3d"
@@ -104,9 +125,15 @@ class TensorViewerApp(TrameApp):
         self.state.seed_origin_x = 0.0
         self.state.seed_origin_y = 0.0
         self.state.seed_origin_z = 0.0
+        self.state.pending_seed_origin_x = 0.0
+        self.state.pending_seed_origin_y = 0.0
+        self.state.pending_seed_origin_z = 0.0
         self.state.seed_normal_x = 0.0
         self.state.seed_normal_y = 1.0
         self.state.seed_normal_z = 0.0
+        self.state.pending_seed_normal_x = 0.0
+        self.state.pending_seed_normal_y = 1.0
+        self.state.pending_seed_normal_z = 0.0
         self.state.seed_normal_error = ""
         self.state.show_seed_plane = True
         self.state.scene_loading = False
@@ -115,10 +142,16 @@ class TensorViewerApp(TrameApp):
         self._build_ui()
         self._update_scene()
 
+        # Only display_mode, field_value, and the eigenvalue checkboxes stay
+        # immediate: each is a single discrete click that already represents
+        # the user's finished intent. Timestep, warp scale, seed density,
+        # glyph density, and the seed origin/normal fields are staged
+        # ("pending_*", see _build_ui) and only take effect through the
+        # "Apply changes" button (_apply_pending_settings) - dragging a
+        # slider or typing a multi-digit number into those used to fire one
+        # full recompute per intermediate value.
         for var in (
-            "timestep", "density", "warp_factor", "display_mode", "glyph_density", "field_value",
-            "seed_origin_x", "seed_origin_y", "seed_origin_z",
-            "seed_normal_x", "seed_normal_y", "seed_normal_z",
+            "display_mode", "field_value",
             "show_eig_max", "show_eig_mid", "show_eig_min",
         ):
             self.state.change(var)(self._on_scene_input_change)
@@ -132,6 +165,11 @@ class TensorViewerApp(TrameApp):
             "show_slice_plane",
         ):
             self.state.change(var)(self._on_slice_plane_change)
+
+    def _get_scene_lock(self):
+        if self._scene_lock is None:
+            self._scene_lock = asyncio.Lock()
+        return self._scene_lock
 
     def _refresh_dataset_metadata(self):
         """(Re)discover timesteps and tensor fields for the currently
@@ -171,6 +209,7 @@ class TensorViewerApp(TrameApp):
         ):
             self.state.max_timestep = n_timesteps - 1
             self.state.timestep = 0
+            self.state.pending_timestep = 0
             self.state.field_options = self._field_options
             self.state.field_value = self._field_options[0]["value"] if self._field_options else ""
             self.state.slice_origin_x = round(float(center[0]), 6)
@@ -179,6 +218,9 @@ class TensorViewerApp(TrameApp):
             self.state.seed_origin_x = round(float(center[0]), 6)
             self.state.seed_origin_y = round(float(center[1]), 6)
             self.state.seed_origin_z = round(float(center[2]), 6)
+            self.state.pending_seed_origin_x = round(float(center[0]), 6)
+            self.state.pending_seed_origin_y = round(float(center[1]), 6)
+            self.state.pending_seed_origin_z = round(float(center[2]), 6)
 
     async def _on_dataset_change(self, **kwargs):
         # Heavy meshes (e.g. the heart, ~674k points) take a long time to
@@ -189,19 +231,20 @@ class TensorViewerApp(TrameApp):
         # plotter/render step runs back on the main thread: PyVista's
         # trame view push relies on the main thread's asyncio event loop and
         # crashes if touched from a worker thread.
-        self.state.scene_loading = True
-        self.state.flush()
-        loop = asyncio.get_event_loop()
+        async with self._get_scene_lock():
+            self.state.scene_loading = True
+            self.state.flush()
+            loop = asyncio.get_event_loop()
 
-        def _work():
-            self._refresh_dataset_metadata()
-            return self._compute_scene_data()
+            def _work():
+                self._refresh_dataset_metadata()
+                return self._compute_scene_data()
 
-        data = await loop.run_in_executor(None, _work)
-        self._camera_initialized = False
-        self._apply_scene_data(data)
-        self.state.scene_loading = False
-        self.state.flush()
+            data = await loop.run_in_executor(None, _work)
+            self._camera_initialized = False
+            self._apply_scene_data(data)
+            self.state.scene_loading = False
+            self.state.flush()
 
     def _clear_actors(self):
         for actor in self._actors.values():
@@ -325,6 +368,7 @@ class TensorViewerApp(TrameApp):
 
         mesh = data["mesh"]
         self._current_mesh_length = mesh.length
+        self._current_mesh = mesh
         self._clear_actors()
         try:
             opacity = max(0.0, min(1.0, float(self.state.geometry_opacity)))
@@ -374,67 +418,91 @@ class TensorViewerApp(TrameApp):
         self._apply_scene_data(self._compute_scene_data())
 
     async def _on_scene_input_change(self, **kwargs):
-        self.state.scene_loading = True
-        self.state.flush()
-        loop = asyncio.get_event_loop()
-        data = await loop.run_in_executor(None, self._compute_scene_data)
-        self._apply_scene_data(data)
-        self.state.scene_loading = False
-        self.state.flush()
-
-    async def _export_animation(self, **kwargs):
-        # scene_loading=True for the whole export (not just `exporting`)
-        # disables the other heavy-recompute controls (dataset, field, warp,
-        # seed plane, ...) too - touching any of them mid-export would spawn
-        # another concurrent recompute racing on the same plotter/actors.
-        self.state.exporting = True
-        self.state.scene_loading = True
-        self.state.export_status = ""
-        self.state.flush()
-        loop = asyncio.get_event_loop()
-
-        saved_timestep = int(self.state.timestep)
-        n_timesteps = len(list_timesteps(self.state.dataset_key))
-
-        try:
-            frames = []
-            for i in range(n_timesteps):
-                # timestep is itself in _on_scene_input_change's watched
-                # list; writing it unsuppressed would fire that handler too,
-                # spawning a second concurrent recompute for the same frame
-                # that races with this loop's own compute/apply calls.
-                with self.state.suppress_change_listeners("timestep"):
-                    self.state.timestep = i
-                # Compute (safe off-thread) and apply/screenshot (main thread
-                # only - see _compute_scene_data) for each frame in turn; the
-                # await between frames also gives the "Rendering frame i/N"
-                # status a chance to actually reach the browser.
-                data = await loop.run_in_executor(None, self._compute_scene_data)
-                # push_view=False: the offscreen render (for the screenshot
-                # below) still happens, but the live 3D view in the browser
-                # isn't pushed for every frame - doing so floods the
-                # websocket faster than the browser can drain it and resets
-                # the connection partway through export.
-                self._apply_scene_data(data, push_view=False)
-                frames.append(self.plotter.screenshot(return_img=True))
-                self.state.export_status = f"Rendering frame {i + 1}/{n_timesteps}..."
-                self.state.flush()
-
-            with self.state.suppress_change_listeners("timestep"):
-                self.state.timestep = saved_timestep
+        async with self._get_scene_lock():
+            self.state.scene_loading = True
+            self.state.flush()
+            loop = asyncio.get_event_loop()
             data = await loop.run_in_executor(None, self._compute_scene_data)
             self._apply_scene_data(data)
-
-            out_path = os.path.join(OUTPUT_DIR, "principal_stress_animation.mp4")
-            await loop.run_in_executor(None, lambda: imageio.mimsave(out_path, frames, fps=4))
-
-            self.state.export_status = f"Animation saved to: {out_path}"
-        except Exception as exc:
-            self.state.export_status = f"Export failed: {exc}"
-        finally:
-            self.state.exporting = False
             self.state.scene_loading = False
             self.state.flush()
+
+    async def _apply_pending_settings(self, **kwargs):
+        """Copy every staged ("pending_*") control into the live state
+        variable _compute_scene_data actually reads, then recompute once.
+        None of the live variables below have their own change listener
+        (see __init__), so these assignments are inert on their own - one
+        click applies whatever combination of timestep/warp/seed
+        plane/density the user staged, instead of one recompute per
+        intermediate slider position or per keystroke."""
+        self.state.timestep = self.state.pending_timestep
+        self.state.warp_factor = self.state.pending_warp_factor
+        self.state.density = self.state.pending_density
+        self.state.glyph_density = self.state.pending_glyph_density
+        self.state.seed_origin_x = self.state.pending_seed_origin_x
+        self.state.seed_origin_y = self.state.pending_seed_origin_y
+        self.state.seed_origin_z = self.state.pending_seed_origin_z
+        self.state.seed_normal_x = self.state.pending_seed_normal_x
+        self.state.seed_normal_y = self.state.pending_seed_normal_y
+        self.state.seed_normal_z = self.state.pending_seed_normal_z
+        await self._on_scene_input_change()
+
+    async def _export_animation(self, **kwargs):
+        async with self._get_scene_lock():
+            # scene_loading=True for the whole export (not just `exporting`)
+            # disables the other heavy-recompute controls (dataset, field,
+            # warp, seed plane, ...) too; the _scene_lock above is the actual
+            # (server-side) guarantee against a concurrent recompute racing
+            # on the same plotter/actors, since the disabled bindings are
+            # only a client-side convenience.
+            self.state.exporting = True
+            self.state.scene_loading = True
+            self.state.export_status = ""
+            self.state.flush()
+            loop = asyncio.get_event_loop()
+
+            saved_timestep = int(self.state.timestep)
+            n_timesteps = len(list_timesteps(self.state.dataset_key))
+
+            try:
+                frames = []
+                for i in range(n_timesteps):
+                    # timestep no longer has a change listener of its own
+                    # (see __init__ - it's only applied via pending_timestep
+                    # and the Apply button), so writing it directly here is
+                    # safe and doesn't need suppress_change_listeners.
+                    self.state.timestep = i
+                    # Compute (safe off-thread) and apply/screenshot (main
+                    # thread only - see _compute_scene_data) for each frame
+                    # in turn; the await between frames also gives the
+                    # "Rendering frame i/N" status a chance to actually reach
+                    # the browser.
+                    data = await loop.run_in_executor(None, self._compute_scene_data)
+                    # push_view=False: the offscreen render (for the
+                    # screenshot below) still happens, but the live 3D view
+                    # in the browser isn't pushed for every frame - doing so
+                    # floods the websocket faster than the browser can drain
+                    # it and resets the connection partway through export.
+                    self._apply_scene_data(data, push_view=False)
+                    frames.append(self.plotter.screenshot(return_img=True))
+                    self.state.export_status = f"Rendering frame {i + 1}/{n_timesteps}..."
+                    self.state.flush()
+
+                self.state.timestep = saved_timestep
+                self.state.pending_timestep = saved_timestep
+                data = await loop.run_in_executor(None, self._compute_scene_data)
+                self._apply_scene_data(data)
+
+                out_path = os.path.join(OUTPUT_DIR, "principal_stress_animation.mp4")
+                await loop.run_in_executor(None, lambda: imageio.mimsave(out_path, frames, fps=4))
+
+                self.state.export_status = f"Animation saved to: {out_path}"
+            except Exception as exc:
+                self.state.export_status = f"Export failed: {exc}"
+            finally:
+                self.state.exporting = False
+                self.state.scene_loading = False
+                self.state.flush()
 
     async def _generate_2d_slice(self, **kwargs):
         self.state.slice_generating = True
@@ -530,12 +598,20 @@ class TensorViewerApp(TrameApp):
                 self.ctrl.view_update()
 
     def _update_slice_plane_actor(self, render=True):
-        """(Re)build the translucent preview plane showing where the 2D
-        slice cut currently sits in 3D, so the user doesn't have to guess
-        or generate the 2D diagram just to see where it will cut. Cheap
-        (just a small pv.Plane), so it runs synchronously on the main
-        thread rather than through the background-thread pipeline used for
-        the heavy tensor/streamline computation."""
+        """(Re)build the translucent preview showing where the 2D slice cut
+        currently sits in 3D, so the user doesn't have to guess or generate
+        the 2D diagram just to see where it will cut.
+
+        Renders the mesh's actual cross-section at that plane (via
+        mesh.slice, the same call the 2D trajectory diagram itself uses),
+        rather than a same-size flat square guessed from the mesh's overall
+        bounding-box diagonal - a fixed square looks plausible for a compact
+        mesh but is a poor stand-in for the real cut shape on an elongated
+        or curved geometry, and gives no visual indication when the plane
+        misses the geometry entirely. Slicing an already-computed mesh is
+        cheap, so this still runs synchronously on the main thread rather
+        than through the background-thread pipeline used for the heavy
+        tensor/streamline computation."""
         if "slice_plane" in self._actors:
             self.plotter.remove_actor(self._actors["slice_plane"])
             del self._actors["slice_plane"]
@@ -554,17 +630,14 @@ class TensorViewerApp(TrameApp):
                 except ValueError as exc:
                     self.state.slice_normal_error = str(exc)
                 else:
-                    self.state.slice_normal_error = ""
-                    # Size from the current mesh's own bounding-box diagonal,
-                    # not self.plotter.bounds: VTK's visible-prop bounds don't
-                    # reliably shrink after remove_actor(), so sizing from the
-                    # scene's bounds would let this very plane's previous size
-                    # leak into the next one and compound on every toggle.
-                    size = max(self._current_mesh_length * 0.9, 1e-6)
-                    plane = pv.Plane(center=origin, direction=normal, i_size=size, j_size=size)
-                    self._actors["slice_plane"] = self.plotter.add_mesh(
-                        plane, color="#ffb300", opacity=0.25, show_edges=True, edge_color="#ffb300",
-                    )
+                    sliced = self._current_mesh.slice(normal=normal, origin=origin) if self._current_mesh is not None else None
+                    if sliced is None or sliced.n_points == 0:
+                        self.state.slice_normal_error = "The slice plane does not intersect the mesh geometry."
+                    else:
+                        self.state.slice_normal_error = ""
+                        self._actors["slice_plane"] = self.plotter.add_mesh(
+                            sliced, color="#ffb300", opacity=0.35, show_edges=True, edge_color="#ffb300", line_width=2,
+                        )
 
         if render:
             self.plotter.render()
@@ -653,14 +726,14 @@ class TensorViewerApp(TrameApp):
 
                 section_title("Time & data")
                 v3.VSlider(
-                    v_model=("timestep", 0),
+                    v_model=("pending_timestep", 0),
                     min=0, max=("max_timestep", self.state.max_timestep), step=1,
                     label="Timestep", thumb_label=True, dense=True, hide_details=True,
                     disabled=("scene_loading", False),
                     classes="mb-3",
                 )
                 v3.VSlider(
-                    v_model=("warp_factor", 1.0),
+                    v_model=("pending_warp_factor", 1.0),
                     min=0, max=3, step=0.25,
                     label="Warp scale", thumb_label=True, dense=True, hide_details=True,
                     disabled=("scene_loading", False),
@@ -680,19 +753,19 @@ class TensorViewerApp(TrameApp):
                     html.Div("Seed plane origin", classes="text-caption", style="opacity:0.7;")
                     with v3.VRow(dense=True, classes="mb-1", no_gutters=True):
                         with v3.VCol():
-                            v3.VTextField(v_model=("seed_origin_x", 0.0), type="number", label="x", density="compact", hide_details=True, disabled=("scene_loading", False))
+                            v3.VTextField(v_model=("pending_seed_origin_x", 0.0), type="number", label="x", density="compact", hide_details=True, disabled=("scene_loading", False))
                         with v3.VCol():
-                            v3.VTextField(v_model=("seed_origin_y", 0.0), type="number", label="y", density="compact", hide_details=True, disabled=("scene_loading", False))
+                            v3.VTextField(v_model=("pending_seed_origin_y", 0.0), type="number", label="y", density="compact", hide_details=True, disabled=("scene_loading", False))
                         with v3.VCol():
-                            v3.VTextField(v_model=("seed_origin_z", 0.0), type="number", label="z", density="compact", hide_details=True, disabled=("scene_loading", False))
+                            v3.VTextField(v_model=("pending_seed_origin_z", 0.0), type="number", label="z", density="compact", hide_details=True, disabled=("scene_loading", False))
                     html.Div("Seed plane normal", classes="text-caption mt-2", style="opacity:0.7;")
                     with v3.VRow(dense=True, classes="mb-2", no_gutters=True):
                         with v3.VCol():
-                            v3.VTextField(v_model=("seed_normal_x", 0.0), type="number", label="x", density="compact", hide_details=True, disabled=("scene_loading", False))
+                            v3.VTextField(v_model=("pending_seed_normal_x", 0.0), type="number", label="x", density="compact", hide_details=True, disabled=("scene_loading", False))
                         with v3.VCol():
-                            v3.VTextField(v_model=("seed_normal_y", 1.0), type="number", label="y", density="compact", hide_details=True, disabled=("scene_loading", False))
+                            v3.VTextField(v_model=("pending_seed_normal_y", 1.0), type="number", label="y", density="compact", hide_details=True, disabled=("scene_loading", False))
                         with v3.VCol():
-                            v3.VTextField(v_model=("seed_normal_z", 0.0), type="number", label="z", density="compact", hide_details=True, disabled=("scene_loading", False))
+                            v3.VTextField(v_model=("pending_seed_normal_z", 0.0), type="number", label="z", density="compact", hide_details=True, disabled=("scene_loading", False))
                     v3.VAlert(
                         "{{ seed_normal_error }}",
                         type="error", density="compact", variant="tonal",
@@ -700,7 +773,7 @@ class TensorViewerApp(TrameApp):
                         classes="mb-2",
                     )
                     v3.VSlider(
-                        v_model=("density", 40),
+                        v_model=("pending_density", 40),
                         min=5, max=100, step=5,
                         label="Seed density", thumb_label=True, dense=True, hide_details=True,
                         disabled=("scene_loading", False),
@@ -710,12 +783,29 @@ class TensorViewerApp(TrameApp):
                 with html.Div(style=("display_mode !== 'Streamlines' ? '' : 'display:none;'",)):
                     section_title("Glyphs")
                     v3.VSlider(
-                        v_model=("glyph_density", 5),
+                        v_model=("pending_glyph_density", 5),
                         min=1, max=10, step=1,
                         label="Glyph density", thumb_label=True, dense=True, hide_details=True,
                         disabled=("scene_loading", False),
                         classes="mb-3",
                     )
+
+                v3.VBtn(
+                    "Apply changes",
+                    click=self._apply_pending_settings,
+                    disabled=("scene_loading", False),
+                    loading=("scene_loading", False),
+                    color="primary",
+                    block=True,
+                    classes="mb-1",
+                )
+                html.Div(
+                    "Timestep, warp scale, seed plane, and density above only "
+                    "take effect once you click this - so setting several of "
+                    "them doesn't re-render the scene after each one.",
+                    classes="text-caption mb-3",
+                    style="opacity: 0.7;",
+                )
 
                 v3.VDivider(classes="mb-3")
 
@@ -823,7 +913,12 @@ class TensorViewerApp(TrameApp):
                             self.ctrl.view_update = view.update
 
                             with v3.VCard(
-                                style="position: absolute; left: 16px; bottom: 16px; z-index: 5; opacity: 0.95;",
+                                # bottom-right, not bottom-left: the axes
+                                # orientation widget (self.plotter.add_axes())
+                                # sits in the bottom-left corner of this same
+                                # view by default, and a left-anchored card
+                                # would otherwise cover it.
+                                style="position: absolute; right: 16px; bottom: 16px; z-index: 5; opacity: 0.95;",
                                 classes="pa-2",
                             ):
                                 with v3.VCardText(classes="pa-2", style="font-size: 15px; line-height: 1.6;"):

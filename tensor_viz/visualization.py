@@ -14,22 +14,51 @@ EIGEN_COMPONENTS = {
 }
 
 
-def _mesh_footprint_on_plane(mesh, origin, e1, e2):
-    """Extent of the mesh's bounding box when projected onto the plane
-    spanned by (e1, e2) through `origin`. Used to size the seed plane to
-    the mesh's actual silhouette from that viewing direction, rather than a
-    single fixed size - a mesh that's long in one direction and narrow in
-    another (e.g. a beam) would otherwise get seeds scattered far outside
-    its own geometry along the narrow axis."""
-    b = mesh.bounds
-    corners = np.array([
-        [x, y, z]
-        for x in (b[0], b[1]) for y in (b[2], b[3]) for z in (b[4], b[5])
-    ])
-    rel = corners - np.asarray(origin, dtype=np.float64)
+def _seed_points_within_slice(mesh, origin, normal, e1, e2, resolution, edge_padding):
+    """Seed points laid out on a regular (u, v) grid across the plane, kept
+    only where the plane actually intersects the mesh.
+
+    The previous approach projected the mesh's overall bounding-box corners
+    onto the plane to size a seed rectangle. That is only a good proxy for
+    the mesh's actual cross-section when the geometry roughly fills its own
+    bounding box; for a shape that curves away from its own bounding box
+    (e.g. the artery), the projected rectangle can be mostly or entirely
+    empty space, silently producing seed points that sit outside the
+    geometry and therefore no visible streamlines at all.
+
+    Slicing the mesh with the same (origin, normal) plane gives the actual
+    cross-section, and each candidate grid point is then tested directly
+    against that cross-section's own cells (mesh.find_containing_cell,
+    the same "is this point actually inside a real cell" query VTK uses
+    internally) rather than against a convex hull of the cut's boundary
+    points. That distinction matters for a hollow cross-section such as
+    the artery's vessel wall: slicing it produces a ring (an annulus), and
+    a convex-hull test has no notion of the hole in the middle, so it
+    would happily place seeds in the empty lumen along with the actual
+    tissue.
+
+    Returns an (M, 3) array of seed points; empty if the plane does not
+    intersect the mesh at all."""
+    origin = np.asarray(origin, dtype=np.float64)
+    sliced = mesh.slice(normal=normal, origin=origin)
+    if sliced.n_points == 0:
+        return np.empty((0, 3))
+
+    rel = sliced.points - origin
     u = rel @ e1
     v = rel @ e2
-    return u.min(), u.max(), v.min(), v.max()
+    u_min, u_max = u.min(), u.max()
+    v_min, v_max = v.min(), v.max()
+    pad_u = max((u_max - u_min) * edge_padding, 1e-9)
+    pad_v = max((v_max - v_min) * edge_padding, 1e-9)
+    u_vals = np.linspace(u_min - pad_u, u_max + pad_u, resolution + 1)
+    v_vals = np.linspace(v_min - pad_v, v_max + pad_v, resolution + 1)
+    uu, vv = np.meshgrid(u_vals, v_vals)
+    candidates_uv = np.column_stack([uu.ravel(), vv.ravel()])
+    candidates_3d = origin + candidates_uv[:, 0:1] * e1 + candidates_uv[:, 1:2] * e2
+
+    cell_ids = np.atleast_1d(sliced.find_containing_cell(candidates_3d))
+    return candidates_3d[cell_ids >= 0]
 
 
 def compute_streamline_tubes(
@@ -40,13 +69,13 @@ def compute_streamline_tubes(
     3D streamlines along whichever principal-eigenvector fields are selected
     in `components` (any subset of "max", "mid", "min").
 
-    The seed plane's extent is fit to the mesh's own footprint when
-    projected onto that plane (see _mesh_footprint_on_plane), plus a small
-    edge_padding margin - sizing it as a single fraction of the overall
-    bounding-box diagonal would scatter most seeds outside the geometry
-    whenever the mesh is much longer in one direction than another (e.g. a
-    beam), since the diagonal reflects the long axis even for a plane whose
-    in-plane axes are the short ones.
+    The seed plane's extent is fit to the mesh's own cross-section at that
+    plane (see _seed_points_within_slice), plus a small edge_padding margin -
+    sizing it from the overall bounding box, or even from the mesh's
+    footprint projected onto the plane, can place seeds outside the geometry
+    entirely for a shape that curves away from its own bounding box (e.g.
+    the artery) or is much longer in one direction than another (e.g. the
+    beam).
 
     `density` is interpreted as a target total seed count, matching the
     slider's old line-seeding semantics: the plane's per-axis grid
@@ -77,16 +106,13 @@ def compute_streamline_tubes(
     if base_radius is None:
         base_radius = 0.001 * bbox_diag
 
-    origin = np.asarray(origin, dtype=np.float64)
-    u_min, u_max, v_min, v_max = _mesh_footprint_on_plane(mesh, origin, e1, e2)
-    pad_u = max((u_max - u_min) * edge_padding, 1e-9 * bbox_diag)
-    pad_v = max((v_max - v_min) * edge_padding, 1e-9 * bbox_diag)
-
     resolution = max(int(round(float(density) ** 0.5)), 1)
-    u_vals = np.linspace(u_min - pad_u, u_max + pad_u, resolution + 1)
-    v_vals = np.linspace(v_min - pad_v, v_max + pad_v, resolution + 1)
-    uu, vv = np.meshgrid(u_vals, v_vals)
-    seed_points = origin + uu.ravel()[:, None] * e1 + vv.ravel()[:, None] * e2
+    seed_points = _seed_points_within_slice(mesh, origin, normal, e1, e2, resolution, edge_padding)
+    if len(seed_points) == 0:
+        raise ValueError(
+            "The seed plane does not intersect the mesh geometry. Move the "
+            "origin so the plane actually cuts through the mesh."
+        )
     seed_plane = pv.PolyData(seed_points)
 
     tubes = {}
